@@ -2,21 +2,23 @@ import asyncio
 import base64
 import json
 import os
+import re
 import shutil
 import tempfile
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib.resources import files
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from .config import Check, Sandbox
-from .domain import CheckResult, RelayError, Usage
-from .providers import Provider
-from .sandbox_workspace import collect_changes, export_snapshot
+from .config import Check, ProtectedCheck, Sandbox
+from .domain import CheckResult, ProtectedCheckResult, RelayError, Usage
+from .providers import Provider, ProviderError
+from .sandbox_workspace import collect_changes, export_snapshot, materialize_tree
 from .service import Route
+from .stream_usage import StreamUsage, TokenTotals, record_usage
 from .workspace import Snapshot
 
 MAX_PROVIDER_STREAM = 8_000_000
@@ -34,13 +36,21 @@ class ContainerResult:
     text: str
     checks: list[CheckResult]
     patch: str | None
+    protected_checks: list[ProtectedCheckResult] = field(default_factory=list)
 
 
 class Docker:
-    def __init__(self, executable: str, host: str, env: dict[str, str], config: Sandbox):
-        self.command = [executable, "--host", host]
+    def __init__(
+        self,
+        command: list[str],
+        env: dict[str, str],
+        config: Sandbox,
+        image_id: str,
+    ):
+        self.command = command
         self.env = env
         self.config = config
+        self.image_id = image_id
 
     @classmethod
     async def open(cls, config: Sandbox) -> "Docker":
@@ -63,21 +73,17 @@ class Docker:
             ]
             if context:
                 command.extend(["--", context])
-            process = await asyncio.create_subprocess_exec(
-                *command,
-                env=env,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            try:
-                async with asyncio.timeout(5):
-                    stdout, _ = await process.communicate()
-            finally:
-                await kill_process(process)
-            host = stdout.decode(errors="replace").strip()
-        if not host or not host.startswith("unix:///") or any(char.isspace() for char in host):
+            host = await docker_output(command, env)
+        if not host.startswith("unix:///") or any(char.isspace() for char in host):
             raise SandboxError("OpenCode requires a Docker context with a local Unix socket")
-        return cls(executable, host, env, config)
+        command = [executable, "--host", host]
+        image_id = await docker_output(
+            [*command, "image", "inspect", "--format", "{{.Id}}", "--", config.image],
+            env,
+        )
+        if not re.fullmatch(r"sha256:[a-f0-9]{64}", image_id):
+            raise SandboxError("configured sandbox image is unavailable in the local Docker daemon")
+        return cls(command, env, config, image_id)
 
     @asynccontextmanager
     async def container(
@@ -122,7 +128,7 @@ class Docker:
             f"type=bind,src={entry},dst=/opt/agentrelay/entry.py,readonly",
             "--workdir=/workspace",
             "--entrypoint=/usr/local/bin/python",
-            self.config.image,
+            self.image_id,
             "-I",
             "-B",
             "/opt/agentrelay/entry.py",
@@ -156,6 +162,23 @@ class Docker:
         finally:
             await kill_process(cleanup)
             await kill_process(process)
+
+
+async def docker_output(command: list[str], env: dict[str, str]) -> str:
+    process = await asyncio.create_subprocess_exec(
+        *command,
+        env=env,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        async with asyncio.timeout(5):
+            stdout, _ = await process.communicate()
+    except TimeoutError:
+        raise SandboxError("Docker did not respond to the sandbox setup request") from None
+    finally:
+        await kill_process(process)
+    return stdout.decode(errors="replace").strip() if process.returncode == 0 else ""
 
 
 async def kill_process(process: asyncio.subprocess.Process) -> None:
@@ -239,7 +262,7 @@ async def forward(
     provider: Provider,
     route: Route,
     frame: dict[str, Any],
-) -> None:
+) -> TokenTotals:
     target = "/messages" if route.config.protocol == "anthropic" else "/chat/completions"
     body = frame.get("body")
     if frame.get("path") != "/v1" + target or not isinstance(body, dict):
@@ -251,10 +274,20 @@ async def forward(
     body.pop("max_completion_tokens", None)
     limit = route.config.max_output_tokens
     body[output_field] = min(value, limit) if type(value) is int and value > 0 else limit
+    if (
+        target == "/chat/completions"
+        and route.config.openai_stream_usage
+        and body.get("stream") is True
+    ):
+        options = body.get("stream_options")
+        body["stream_options"] = {
+            **(options if isinstance(options, dict) else {}),
+            "include_usage": True,
+        }
     async with provider.stream("POST", target, body, events=True) as response:
         content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
         if content_type not in {"application/json", "text/event-stream"}:
-            raise SandboxError("endpoint returned an unsupported inference content type")
+            raise ProviderError("endpoint returned an unsupported inference content type")
         await send(
             process,
             {
@@ -263,15 +296,20 @@ async def forward(
                 "content_type": content_type,
             },
         )
+        meter = StreamUsage(route.config.protocol) if content_type == "text/event-stream" else None
         received = 0
         async for chunk in response.aiter_raw():
             received += len(chunk)
             if received > MAX_PROVIDER_STREAM:
-                raise SandboxError("endpoint exceeded the streaming response size limit")
+                raise ProviderError("endpoint exceeded the streaming response size limit")
+            if meter is not None:
+                meter.feed(chunk)
             for offset in range(0, len(chunk), 65_536):
                 encoded = base64.b64encode(chunk[offset : offset + 65_536]).decode("ascii")
                 await send(process, {"kind": "chunk", "data": encoded})
         await send(process, {"kind": "end"})
+
+        return meter.totals() if meter else (None, None)
 
 
 async def generate(
@@ -318,7 +356,11 @@ async def generate(
                     if usage.requests >= max_turns:
                         raise SandboxError("OpenCode exceeded its inference request budget")
                     usage.requests += 1
-                    await forward(process, provider, route, frame)
+                    counts: TokenTotals = (None, None)
+                    try:
+                        counts = await forward(process, provider, route, frame)
+                    finally:
+                        record_usage(usage, counts)
                 case "text" if isinstance(frame.get("text"), str):
                     chunk = frame["text"]
                     size += len(chunk)
@@ -345,7 +387,7 @@ async def check_in_container(
     docker: Docker,
     workspace: Path,
     entry: Path,
-    check: Check,
+    check: Check | ProtectedCheck,
 ) -> CheckResult:
     output = ""
     outcome = "unavailable"
@@ -355,7 +397,10 @@ async def check_in_container(
             asyncio.timeout(check.timeout_s + 12),
             docker.container(workspace, entry, writable=False, frame_limit=262_144) as process,
         ):
-            await send(process, {"mode": "check", "argv": check.argv, "timeout_s": check.timeout_s})
+            request = {"mode": "check", "argv": check.argv, "timeout_s": check.timeout_s}
+            if isinstance(check, ProtectedCheck):
+                request["protected"] = True
+            await send(process, request)
             async for frame in receive(process):
                 if frame.get("kind") == "output" and isinstance(frame.get("text"), str):
                     output = (output + frame["text"])[-MAX_CHECK_OUTPUT:]
@@ -364,6 +409,8 @@ async def check_in_container(
                     exit_code = code if type(code) is int else None
                     if frame.get("timed_out") is True:
                         outcome = "timed_out"
+                    elif frame.get("unavailable") is True:
+                        outcome = "unavailable"
                     elif exit_code is not None:
                         outcome = "passed" if exit_code == 0 else "failed"
                     break
@@ -376,6 +423,27 @@ async def check_in_container(
     except TimeoutError:
         outcome = "timed_out"
     return CheckResult(name=check.name, outcome=outcome, exit_code=exit_code, output=output)
+
+
+def compare_protected(
+    base: CheckResult,
+    candidate: CheckResult,
+    image_id: str | None = None,
+) -> ProtectedCheckResult:
+    compared = {
+        ("passed", "passed"): "passed_both",
+        ("passed", "failed"): "regression",
+        ("failed", "failed"): "fails_on_both",
+        ("failed", "passed"): "fixed",
+    }
+    comparison = compared.get((base.outcome, candidate.outcome), "inconclusive")
+    return ProtectedCheckResult(
+        name=base.name,
+        base=base,
+        candidate=candidate,
+        comparison=comparison,
+        image_id=image_id,
+    )
 
 
 async def run_opencode(
@@ -409,12 +477,25 @@ async def run_opencode(
             max_turns,
             max_runtime_s,
         )
-        await collect_changes(snapshot, workspace, before)
+        after = await collect_changes(snapshot, workspace, before)
         patch = await snapshot.patch()
         checks: list[CheckResult] = []
+        protected: list[ProtectedCheckResult] = []
         if patch:
+            if snapshot.workspace.protected_checks:
+                base = directory / "base"
+                candidate = directory / "candidate"
+                materialize_tree(snapshot, base, before)
+                materialize_tree(snapshot, candidate, after)
+                for check in snapshot.workspace.protected_checks:
+                    base_result = await check_in_container(docker, base, entry, check)
+                    candidate_result = await check_in_container(docker, candidate, entry, check)
+                    protected.append(
+                        compare_protected(base_result, candidate_result, docker.image_id)
+                    )
+                workspace = candidate
             checks = [
                 await check_in_container(docker, workspace, entry, check)
                 for check in snapshot.workspace.checks
             ]
-        return ContainerResult(text, checks, patch)
+        return ContainerResult(text, checks, patch, protected)

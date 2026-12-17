@@ -6,6 +6,18 @@ from .config import ModelId, Name, StrictModel
 
 Mode = Literal["inspect", "propose", "complete"]
 Runner = Literal["builtin", "opencode"]
+FailureKind = Literal["provider", "verification", "timeout", "sandbox", "worker", "policy"]
+Comparison = Literal["passed_both", "regression", "fails_on_both", "fixed", "inconclusive"]
+RouteState = Literal[
+    "available", "credential_missing", "capacity", "shared_pool_capacity", "cooldown"
+]
+RouteReason = Literal[
+    "endpoint_pinned",
+    "only_available",
+    "configured_priority",
+    "lower_utilization",
+    "stable_order",
+]
 Status = Literal["queued", "running", "succeeded", "failed", "cancelled", "interrupted"]
 JobId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
 RequestId = Annotated[str, Field(pattern=r"^[A-Za-z0-9._:-]{1,128}$")]
@@ -72,10 +84,44 @@ class CheckResult(BaseModel):
     output: str = Field(max_length=4000)
 
 
+class ProtectedCheckResult(BaseModel):
+    name: Name
+    base: CheckResult
+    candidate: CheckResult
+    comparison: Comparison
+    image_id: str | None = None
+
+
+class RouteCandidate(BaseModel):
+    endpoint: Name
+    model: ModelId
+    eligible_models: int
+    state: RouteState
+    priority: int
+    active: int
+    capacity: int
+    pool: Name | None = None
+    pool_active: int | None = None
+    pool_capacity: int | None = None
+    cooldown_remaining_s: float | None = None
+
+
+class RouteDecision(BaseModel):
+    reason: RouteReason
+    selected_endpoint: Name
+    selected_model: ModelId
+    requested_endpoint: Name | None
+    requested_model: ModelId | None
+    candidates: list[RouteCandidate]
+
+
 class JobDetail(JobSummary):
     runner: Runner = "builtin"
     checks: list[CheckResult] = Field(default_factory=list)
+    protected_checks: list[ProtectedCheckResult] = Field(default_factory=list)
     requested_endpoint: Name | None = None
+    routing: RouteDecision | None = None
+    failure_kind: FailureKind | None = None
     requested_model: ModelId | None = None
     result: str | None = None
     error: str | None = None
@@ -93,6 +139,7 @@ class Patch(BaseModel):
     commit: str
     patch: str
     checks: list[CheckResult] = Field(default_factory=list)
+    protected_checks: list[ProtectedCheckResult] = Field(default_factory=list)
 
 
 class RouteInfo(BaseModel):
@@ -114,6 +161,7 @@ class WorkspaceInfo(BaseModel):
     writable: bool
     opencode: bool = False
     checks: list[Name] = Field(default_factory=list)
+    protected_checks: list[Name] = Field(default_factory=list)
 
 
 class ProbeInfo(BaseModel):

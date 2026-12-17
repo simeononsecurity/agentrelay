@@ -54,3 +54,16 @@ context_tokens = 32768
 # name = "unit-tests"
 # argv = ["python", "-m", "unittest", "discover", "-s", "tests"]
 # timeout_s = 60
+
+#
+# If an OpenAI-compatible endpoint supports streamed usage reporting:
+# openai_stream_usage = true
+# Add this setting to the endpoint table, above its models.
+#
+# Optional acceptance executable baked into the trusted sandbox image:
+#
+# [[workspaces.demo.protected_checks]]
+# name = "acceptance"
+# executable = "/opt/agentrelay-checks/verify"
+# args = ["--strict"]
+# timeout_s = 60

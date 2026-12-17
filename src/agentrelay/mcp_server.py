@@ -4,6 +4,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
+from .batches import BatchId, BatchItem, BatchReport, BatchRequest, BatchService
 from .config import ModelId, Name
 from .domain import (
     JobDetail,
@@ -18,6 +19,13 @@ from .domain import (
     Status,
     Task,
     WorkspaceInfo,
+)
+from .scorecards import (
+    ScorecardDays,
+    ScorecardLimit,
+    ScorecardPageToken,
+    ScorecardReport,
+    scorecards,
 )
 from .service import Relay
 
@@ -43,8 +51,8 @@ def create_server(relay: Relay) -> FastMCP:
         instructions=(
             "Delegate a bounded task using run_agent, then inspect job_status or wait_job. "
             "List workspaces and models before choosing a route. Proposals are reviewable patches "
-            "against a pinned commit. Only run_agent and local_complete schedule inference. "
-            "Use a stable request_id when retrying a submission."
+            "against a pinned commit. Use submit_batch for independent tasks on the same base. "
+            "Use a stable request_id when retrying. Read endpoint_scorecards for measured history."
         ),
     )
 
@@ -69,6 +77,44 @@ def create_server(relay: Relay) -> FastMCP:
     async def probe_endpoint(endpoint: Name) -> ProbeInfo:
         """Check the selected endpoint's live model catalog and list missing configured models."""
         return (await relay.probe(endpoint))[0]
+
+    batches = BatchService(relay)
+
+    @server.tool(annotations=QUEUE_JOB)
+    async def submit_batch(
+        workspace: Name,
+        items: Annotated[list[BatchItem], Field(min_length=2, max_length=12)],
+        request_id: RequestId | None = None,
+    ) -> BatchReport:
+        """Queue independent jobs against one pinned commit. Each item may select its own route."""
+        return await batches.submit(
+            BatchRequest(workspace=workspace, items=items, request_id=request_id)
+        )
+
+    @server.tool(annotations=READ_LOCAL)
+    def batch_status(batch_id: BatchId) -> BatchReport:
+        """Read batch job results and file-level risks before reviewing individual patches."""
+        return batches.status(batch_id)
+
+    @server.tool(annotations=READ_LOCAL)
+    def endpoint_scorecards(
+        days: ScorecardDays = 30,
+        endpoint: Name | None = None,
+        model: ModelId | None = None,
+        workspace: Name | None = None,
+        limit: ScorecardLimit = 50,
+        before: ScorecardPageToken | None = None,
+    ) -> ScorecardReport:
+        """Compare measured latency, token usage, failures and verification by inference route."""
+        return scorecards(
+            relay.store,
+            days=days,
+            endpoint=endpoint,
+            model=model,
+            workspace=workspace,
+            limit=limit,
+            before=before,
+        )
 
     @server.tool(annotations=QUEUE_JOB)
     async def run_agent(
@@ -113,7 +159,7 @@ def create_server(relay: Relay) -> FastMCP:
 
     @server.tool(annotations=READ_LOCAL)
     def job_status(job_id: JobId) -> JobDetail:
-        """Read a job's status, result, usage, changed paths and check results."""
+        """Read result, check evidence, usage and why the worker chose the endpoint and model."""
         return relay.store.job(job_id)
 
     @server.tool(annotations=READ_LOCAL)

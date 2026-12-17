@@ -25,6 +25,7 @@ MAX_TEXT = 40_000
 MAX_CHECK_OUTPUT = 24_000
 TIMEOUT_EXIT = 124
 POST_PATHS = {"/v1/chat/completions", "/v1/messages"}
+PROTECTED_CHECK_DIRECTORY = Path("/opt/agentrelay-checks")
 
 
 class ProtocolError(ValueError):
@@ -300,19 +301,41 @@ def read_agent_stdout(process: subprocess.Popen[bytes]) -> tuple[str, bool]:
     return output, agent_error
 
 
-def run_check(frames: Frames, argv: list[str], timeout: float) -> None:
+def protected_argv(argv: list[str]) -> list[str]:
+    directory = PROTECTED_CHECK_DIRECTORY
+    requested = Path(argv[0])
+    if not requested.is_relative_to(directory) or directory.resolve(strict=True) != directory:
+        raise PermissionError("protected check path escapes the image directory")
+    resolved = requested.resolve(strict=True)
+    if not resolved.is_relative_to(directory) or not resolved.is_file():
+        raise PermissionError("protected check path escapes the image directory")
+    return [str(resolved), *argv[1:]]
+
+
+def run_check(frames: Frames, argv: list[str], timeout: float, *, protected: bool = False) -> None:
     try:
+        if protected:
+            argv = protected_argv(argv)
         with tempfile.TemporaryDirectory(prefix="agentrelay-", dir="/tmp") as home:
-            with child(argv, isolated_env(home), timeout, merge_stderr=True) as (process, expired):
+            env = isolated_env(home)
+            if protected:
+                env["PATH"] = "/usr/local/bin:/usr/bin:/bin"
+            with child(argv, env, timeout, merge_stderr=True) as (process, expired):
                 stream_check_output(frames, process)
                 code = process.wait()
                 timed_out = expired.is_set()
     except FileNotFoundError:
         frames.send("output", text="Check executable is unavailable in the sandbox image.\n")
-        code, timed_out = 127, False
+        frames.send("exit", code=None if protected else 127, timed_out=False, unavailable=True)
+        return
     except PermissionError:
         frames.send("output", text="Check executable is inaccessible in the sandbox image.\n")
-        code, timed_out = 126, False
+        frames.send("exit", code=None if protected else 126, timed_out=False, unavailable=True)
+        return
+    except (OSError, RuntimeError):
+        frames.send("output", text="Check executable could not be started in the sandbox image.\n")
+        frames.send("exit", code=None, timed_out=False, unavailable=True)
+        return
     frames.send("exit", code=None if timed_out else code, timed_out=timed_out)
 
 
@@ -356,15 +379,17 @@ def main() -> None:
             run_agent(frames, task, config, timeout, limit)
         elif job.get("mode") == "check":
             argv = job.get("argv")
+            protected = job.get("protected", False)
             if (
                 not isinstance(argv, list)
                 or not 1 <= len(argv) <= 64
+                or type(protected) is not bool
                 or not all(
                     isinstance(arg, str) and len(arg) <= 8192 and "\0" not in arg for arg in argv
                 )
             ):
                 raise ProtocolError
-            run_check(frames, argv, timeout)
+            run_check(frames, argv, timeout, protected=protected)
         else:
             raise ProtocolError
     except (OSError, ValueError, OverflowError):

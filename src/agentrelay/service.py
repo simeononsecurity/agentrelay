@@ -35,10 +35,20 @@ class Relay:
                 raise RelayError("unknown workspace; use list_workspaces")
             if request.mode == "propose" and not workspace.writable:
                 raise RelayError("workspace is configured for inspection only")
+            if (
+                request.mode == "propose"
+                and workspace.protected_checks
+                and request.runner != "opencode"
+            ):
+                raise RelayError(
+                    "workspace protected checks require runner='opencode' for proposals"
+                )
             if request.runner == "opencode":
                 if self.settings.sandbox is None or not workspace.opencode:
                     raise RelayError("OpenCode runner is disabled for this workspace")
-                if request.mode == "propose" and not workspace.checks:
+                if request.mode == "propose" and not (
+                    workspace.checks or workspace.protected_checks
+                ):
                     raise RelayError("OpenCode proposals require at least one configured check")
             allowed = self.settings.endpoints.keys() & set(workspace.endpoints)
         return [

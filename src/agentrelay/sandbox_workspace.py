@@ -31,6 +31,16 @@ def as_text(data: bytes) -> str:
     return data.decode("utf-8")
 
 
+def materialize_tree(snapshot: Snapshot, directory: Path, contents: dict[str, bytes]) -> None:
+    directory.mkdir(mode=0o700)
+    for name, data in contents.items():
+        target = directory / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        blob = snapshot.visible.get(name)
+        target.chmod(0o700 if blob and blob.executable else 0o600)
+
+
 async def export_snapshot(snapshot: Snapshot, directory: Path) -> dict[str, bytes]:
     total = 0
     files: dict[str, bytes] = {}

@@ -52,6 +52,8 @@ Each endpoint describes a protocol, API root, exact model IDs, and a slot count.
 
 Use `list_models` and `list_workspaces` to choose a route. Call `run_agent` with a task and workspace. Use `mode="inspect"` for read-only analysis or `mode="propose"` to request a patch from a writable workspace. Use `local_complete` for a task with no workspace access. Continuation uses `job_status` or `wait_job`. Send a stable `request_id` so a retried submission returns the existing job.
 
+Use `submit_batch` to queue independent jobs against one commit. `batch_status` reports shared-file and path collisions before review. `endpoint_scorecards` compares measured outcomes by model, and `job_status` records the routing decision. [MCP tools and batch guide](docs/batches-and-scorecards.md)
+
 The CLI supports the same workflow.
 
 ```sh

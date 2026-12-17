@@ -10,9 +10,11 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
+from .batches import BatchRequest, BatchService
 from .config import load_settings
 from .domain import JobRequest, RelayError
 from .mcp_server import create_server
+from .scorecards import scorecards
 from .service import Relay
 from .store import Store
 from .worker import Worker
@@ -37,6 +39,16 @@ def parse_args() -> argparse.Namespace:
     submit.add_argument("--endpoint")
     submit.add_argument("--model")
     submit.add_argument("--request-id")
+    batch = commands.add_parser("batch-submit", help="queue a batch from a JSON file or stdin")
+    batch.add_argument("request", help="path to JSON, or - to read stdin")
+    commands.add_parser("batch-status", help="show jobs and patch overlaps").add_argument(
+        "batch_id"
+    )
+    scores = commands.add_parser("scorecards", help="show measured history by endpoint and model")
+    scores.add_argument("--days", type=int, default=30)
+    for field in ("endpoint", "model", "workspace", "before"):
+        scores.add_argument(f"--{field}")
+    scores.add_argument("--limit", type=int, default=50)
     for command in ("status", "cancel", "patch"):
         commands.add_parser(command).add_argument("job_id")
     return parser.parse_args()
@@ -78,6 +90,18 @@ async def monitor(relay: Relay, *, once: bool, interval: float) -> None:
         await asyncio.sleep(interval)
 
 
+def read_batch(source: str) -> BatchRequest:
+    max_bytes = 3_000_000
+    if source == "-":
+        payload = sys.stdin.buffer.read(max_bytes + 1)
+    else:
+        with Path(source).open("rb") as stream:
+            payload = stream.read(max_bytes + 1)
+    if len(payload) > max_bytes:
+        raise RelayError("batch JSON exceeds the input size limit")
+    return BatchRequest.model_validate_json(payload)
+
+
 def dispatch(relay: Relay, args: argparse.Namespace) -> int:
     match args.command:
         case "mcp":
@@ -100,6 +124,22 @@ def dispatch(relay: Relay, args: argparse.Namespace) -> int:
                 request_id=args.request_id,
             )
             print(asyncio.run(relay.submit(request)).model_dump_json(indent=2))
+        case "batch-submit":
+            request = read_batch(args.request)
+            print(asyncio.run(BatchService(relay).submit(request)).model_dump_json(indent=2))
+        case "batch-status":
+            print(BatchService(relay).status(args.batch_id).model_dump_json(indent=2))
+        case "scorecards":
+            report = scorecards(
+                relay.store,
+                days=args.days,
+                endpoint=args.endpoint,
+                model=args.model,
+                workspace=args.workspace,
+                limit=args.limit,
+                before=args.before,
+            )
+            print(report.model_dump_json(indent=2))
         case "status":
             print(relay.store.job(args.job_id).model_dump_json(indent=2))
         case "cancel":

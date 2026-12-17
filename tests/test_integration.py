@@ -448,9 +448,16 @@ def test_provider_failure_has_no_replay_and_new_work_uses_another_route(tmp_path
             failed = await relay.wait(first.id, 3)
             assert failed.status == "failed"
             assert "HTTP 503" in failed.error and "private diagnostic" not in failed.error
+            assert failed.failure_kind == "provider"
+            assert failed.routing.reason == "stable_order"
             second = await relay.submit(JobRequest(task="New work", mode="complete"))
             done = await relay.wait(second.id, 3)
             assert done.result == "Other route"
+            assert done.routing.reason == "only_available"
+            assert {item.endpoint: item.state for item in done.routing.candidates} == {
+                "one": "cooldown",
+                "two": "available",
+            }
             assert destinations == ["one.invalid", "two.invalid"]
         finally:
             stop.set()
@@ -478,10 +485,12 @@ def test_opencode_policy_and_failed_check_evidence(tmp_path, repo, monkeypatch):
         configured = Relay(Settings.model_validate(policy), relay.store)
         with pytest.raises(RelayError, match="at least one configured check"):
             await configured.submit(request)
-        policy["workspaces"]["code"]["checks"] = [
-            {"name": "tests", "argv": ["python", "-m", "unittest"]},
+        policy["workspaces"]["code"]["protected_checks"] = [
+            {"name": "acceptance", "executable": "/opt/agentrelay-checks/verify"},
         ]
         configured = Relay(Settings.model_validate(policy), relay.store)
+        with pytest.raises(RelayError, match="protected checks require"):
+            await configured.submit(request.model_copy(update={"runner": "builtin"}))
 
         async def agent(config, snapshot, directory, task, route, provider, usage, *limits):
             await snapshot.invoke("write_file", {"path": "src/app.py", "content": "value = 2\n"})
@@ -525,7 +534,14 @@ def test_v1_store_migrates_running_and_idempotent_submissions(tmp_path):
     request = JobRequest(task="Old task", mode="complete", request_id="stable")
     conn = sqlite3.connect(directory / "jobs.sqlite3")
     try:
-        conn.executescript(SCHEMA.replace("    checks TEXT NOT NULL DEFAULT '[]',", ""))
+        legacy = "\n".join(
+            line
+            for line in SCHEMA.splitlines()
+            if not line.strip().startswith(
+                ("checks ", "protected_checks ", "routing ", "failure_kind ")
+            )
+        )
+        conn.executescript(legacy)
         conn.execute("PRAGMA user_version=1")
         conn.execute(
             "INSERT INTO jobs(id, request_id, request, mode, status, submitted_at, fingerprint) "
@@ -537,7 +553,7 @@ def test_v1_store_migrates_running_and_idempotent_submissions(tmp_path):
         conn.close()
     store = Store(directory)
     with store.connect() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
     assert store.existing(request) == "1" * 32
     assert store.job("1" * 32).runner == "builtin"
     assert store.job("1" * 32).checks == []
@@ -572,5 +588,91 @@ def test_sandbox_snapshot_filters_metadata_and_rejects_symlink_outputs(tmp_path,
         (directory / "src" / "escaped.py").symlink_to(repo / "src" / "tracked.env")
         with pytest.raises(RelayError, match="unreadable or unsafe"):
             await collect_changes(snapshot, directory, original)
+
+    asyncio.run(case())
+
+
+def test_mcp_batch_overlap_and_route_history(tmp_path, repo):
+    from agentrelay.config import load_settings
+
+    config = tmp_path / "batch.toml"
+    config.write_text(f"""
+[endpoints.one]
+base_url = "https://one.invalid/v1"
+[endpoints.one.models.fixture]
+[endpoints.two]
+base_url = "https://two.invalid/v1"
+[endpoints.two.models.fixture]
+[workspaces.code]
+path = "{repo}"
+endpoints = ["one", "two"]
+include = ["src/app.py"]
+writable = true
+""")
+    settings = load_settings(config)
+    relay = Relay(settings, Store(Path(settings.state_dir)))
+
+    async def case():
+        async def handler(request):
+            body = json.loads(request.content)
+            if body["messages"][-1]["role"] == "user":
+                return completion(
+                    None,
+                    [
+                        call("edit", "write_file", path="src/app.py", content="value = 2\n"),
+                    ],
+                )
+            return completion("Proposed an edit.")
+
+        stop = asyncio.Event()
+        worker = asyncio.create_task(
+            Worker(relay, interval=0.01).run(
+                stop,
+                httpx.MockTransport(handler),
+            )
+        )
+        try:
+            params = StdioServerParameters(
+                command=sys.executable,
+                args=["-m", "agentrelay.cli", "--config", str(config), "mcp"],
+            )
+            async with stdio_client(params) as (read, write), ClientSession(read, write) as mcp:
+                await mcp.initialize()
+                discovered = {tool.name for tool in (await mcp.list_tools()).tools}
+                assert {"submit_batch", "batch_status", "endpoint_scorecards"} <= discovered
+                arguments = {
+                    "workspace": "code",
+                    "request_id": "compare-editors",
+                    "items": [
+                        {"label": endpoint, "endpoint": endpoint, "task": "Change the value"}
+                        for endpoint in ("one", "two")
+                    ],
+                }
+                issued = await mcp.call_tool("submit_batch", arguments)
+                assert not issued.isError, issued.content
+                first = issued.structuredContent
+                repeated = (await mcp.call_tool("submit_batch", arguments)).structuredContent
+                assert first["id"] == repeated["id"]
+                assert [job["id"] for job in first["jobs"]] == [
+                    job["id"] for job in repeated["jobs"]
+                ]
+                for summary in first["jobs"]:
+                    result = await mcp.call_tool("wait_job", {"job_id": summary["id"]})
+                    job = result.structuredContent
+                    assert job["status"] == "succeeded"
+                    assert job["routing"]["reason"] == "endpoint_pinned"
+                    assert job["routing"]["selected_endpoint"] == summary["label"]
+                report = await mcp.call_tool("batch_status", {"batch_id": first["id"]})
+                assert report.structuredContent["state"] == "completed"
+                assert report.structuredContent["overlap_count"] == 1
+                assert report.structuredContent["overlaps"][0]["kind"] == "same_file"
+                scores = await mcp.call_tool("endpoint_scorecards", {"workspace": "code"})
+                routes = scores.structuredContent["routes"]
+                assert [route["endpoint"] for route in routes] == ["one", "two"]
+                assert [route["input_tokens"] for route in routes] == [20, 20]
+                assert [route["protected_checks"]["checked_jobs"] for route in routes] == [0, 0]
+        finally:
+            stop.set()
+            await worker
 
     asyncio.run(case())

@@ -55,6 +55,15 @@ def openai_events(body):
             ],
         }
         yield "data: " + json.dumps(data) + "\n\n"
+    reported = {
+        "id": "fixture",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "fixture-openai",
+        "choices": [],
+        "usage": {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10},
+    }
+    yield "data: " + json.dumps(reported) + "\n\n"
     yield "data: [DONE]\n\n"
 
 
@@ -112,6 +121,7 @@ class InferenceFixture(BaseHTTPRequestHandler):
         if self.path == "/openai/v1/chat/completions":
             assert self.headers["Authorization"] == "Bearer fixture-openai-key"
             assert body["model"] == "fixture-openai"
+            assert body["stream_options"]["include_usage"] is True
             events = openai_events(body)
         else:
             assert self.path == "/anthropic/v1/messages"
@@ -126,7 +136,14 @@ class InferenceFixture(BaseHTTPRequestHandler):
             self.wfile.flush()
 
 
-def test_mcp_runs_open_code_and_attaches_isolated_check_results(tmp_path, monkeypatch):
+@pytest.mark.parametrize("protected", [False, True])
+def test_mcp_runs_open_code_and_attaches_isolated_check_results(tmp_path, monkeypatch, protected):
+    image = "agentrelay-sandbox:2.0.24"
+    if protected:
+        image = os.environ.get("AGENTRELAY_PROTECTED_SMOKE_IMAGE")
+        if not image:
+            pytest.skip("build and select the protected-check Docker fixture")
+
     repo = tmp_path / "source"
     repo.mkdir()
     (repo / "src").mkdir()
@@ -152,10 +169,11 @@ def test_mcp_runs_open_code_and_attaches_isolated_check_results(tmp_path, monkey
 max_active = 2
 max_runtime_s = 90
 [sandbox]
-image = "agentrelay-sandbox:2.0.24"
+image = {json.dumps(image)}
 [endpoints.openai]
 base_url = "http://127.0.0.1:{server.server_port}/openai/v1"
 key_env = "AGENTRELAY_SMOKE_OPENAI"
+openai_stream_usage = true
 [endpoints.openai.models.fixture-openai]
 context_tokens = 32768
 [endpoints.anthropic]
@@ -205,6 +223,15 @@ opencode = true
 name = "expected-failure"
 argv = ["python", "-c", 'print("fixture failed"); raise SystemExit(7)']
 """)
+    if protected:
+        with config.open("a") as stream:
+            for workspace, expected in (("pass", "2"), ("fail", "1")):
+                stream.write(f"""
+[[workspaces.{workspace}.protected_checks]]
+name = "protected-value"
+executable = "/opt/agentrelay-checks/verify-value"
+args = ["{expected}"]
+""")
     args = ["-m", "agentrelay.cli", "--config", str(config)]
 
     async def case():
@@ -239,11 +266,25 @@ argv = ["python", "-c", 'print("fixture failed"); raise SystemExit(7)']
             assert [job["status"] for job in statuses] == ["succeeded", "failed"], summaries
             assert statuses[0]["checks"][0]["output"].strip() == "verified isolated snapshot"
             assert statuses[1]["checks"][0]["exit_code"] == 7
+            if protected:
+                fixed = statuses[0]["protected_checks"][0]
+                regression = statuses[1]["protected_checks"][0]
+                assert fixed["comparison"] == "fixed"
+                assert fixed["image_id"].startswith("sha256:")
+                assert fixed["image_id"] == regression["image_id"]
+                assert fixed["base"]["output"].strip() == "value = 1"
+                assert fixed["candidate"]["output"].strip() == "value = 2"
+                assert regression["comparison"] == "regression"
+                assert regression["base"]["outcome"] == "passed"
+                assert regression["candidate"]["outcome"] == "failed"
             for job in statuses:
+                assert job["usage"]["input_tokens"] > 0
+                assert job["usage"]["output_tokens"] > 0
                 patch = await mcp.call_tool("get_patch", {"job_id": job["id"]})
                 assert not patch.isError, patch.content
                 artifact = patch.structuredContent
                 assert artifact["commit"] == commit and artifact["checks"] == job["checks"]
+                assert artifact["protected_checks"] == job["protected_checks"]
                 assert "+value = 2" in artifact["patch"]
                 proposal = tmp_path / "proposal.patch"
                 proposal.write_text(artifact["patch"])
@@ -255,6 +296,14 @@ argv = ["python", "-c", 'print("fixture failed"); raise SystemExit(7)']
                     check=True,
                 )
                 assert not (repo / "must-stay-read-only").exists()
+
+            facts = await mcp.call_tool("endpoint_scorecards", {})
+            cards = {route["endpoint"]: route for route in facts.structuredContent["routes"]}
+            assert cards["openai"]["input_token_samples"] == 1
+            assert cards["anthropic"]["output_token_samples"] == 1
+            if protected:
+                assert cards["openai"]["protected_checks"]["pass_rate"] == 1
+                assert cards["anthropic"]["protected_checks"]["regression_jobs"] == 1
 
     try:
         with subprocess.Popen([sys.executable, *args, "worker"]) as worker:

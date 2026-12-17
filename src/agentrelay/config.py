@@ -11,6 +11,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 Name = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_-]{0,62}$")]
 ModelId = Annotated[str, Field(min_length=1, max_length=160)]
 EnvName = Annotated[str, Field(pattern=r"^[A-Z_][A-Z0-9_]*$")]
+CheckArgument = Annotated[str, Field(min_length=1, max_length=2048)]
+PROTECTED_CHECK_DIRECTORY = "/opt/agentrelay-checks"
 
 
 class StrictModel(BaseModel):
@@ -35,6 +37,7 @@ class Endpoint(StrictModel):
     max_request_bytes: int = Field(default=100_000, ge=8192, le=1_000_000)
     openai_token_field: Literal["max_tokens", "max_completion_tokens"] = "max_tokens"
     models: dict[ModelId, ModelConfig] = Field(min_length=1, max_length=100)
+    openai_stream_usage: bool = False
 
     @model_validator(mode="after")
     def check_url(self) -> "Endpoint":
@@ -63,23 +66,45 @@ class Endpoint(StrictModel):
         return os.environ.get(self.key_env) if self.key_env else None
 
 
+def validate_check_args(argv: list[str]) -> None:
+    if (
+        argv[0].startswith("-")
+        or any("\0" in arg for arg in argv)
+        or sum(len(arg.encode("utf-8")) for arg in argv) > 16_000
+    ):
+        raise ValueError("check must start with an executable and use literal arguments")
+
+
 class Check(StrictModel):
     name: Name
-    argv: list[Annotated[str, Field(min_length=1, max_length=2048)]] = Field(
-        min_length=1,
-        max_length=32,
-    )
+    argv: list[CheckArgument] = Field(min_length=1, max_length=32)
     timeout_s: int = Field(default=60, ge=1, le=600)
 
     @model_validator(mode="after")
     def check_arguments(self) -> "Check":
-        if (
-            self.argv[0].startswith("-")
-            or any("\0" in arg for arg in self.argv)
-            or sum(len(arg.encode("utf-8")) for arg in self.argv) > 16_000
-        ):
-            raise ValueError("check must start with an executable and use literal arguments")
+        validate_check_args(self.argv)
         return self
+
+
+class ProtectedCheck(StrictModel):
+    name: Name
+    executable: Annotated[
+        str, Field(pattern=r"^/opt/agentrelay-checks/[a-zA-Z0-9._/-]+$", max_length=240)
+    ]
+    args: list[CheckArgument] = Field(default_factory=list, max_length=31)
+    timeout_s: int = Field(default=60, ge=1, le=600)
+
+    @model_validator(mode="after")
+    def check_arguments(self) -> "ProtectedCheck":
+        path = self.executable.removeprefix(PROTECTED_CHECK_DIRECTORY + "/")
+        if any(part in {"", ".", ".."} for part in path.split("/")):
+            raise ValueError("protected check must name an executable under /opt/agentrelay-checks")
+        validate_check_args(self.argv)
+        return self
+
+    @property
+    def argv(self) -> list[str]:
+        return [self.executable, *self.args]
 
 
 class Sandbox(StrictModel):
@@ -97,6 +122,7 @@ class Workspace(StrictModel):
     writable: bool = False
     opencode: bool = False
     checks: list[Check] = Field(default_factory=list, max_length=5)
+    protected_checks: list[ProtectedCheck] = Field(default_factory=list, max_length=5)
     max_files: int = Field(default=500, ge=1, le=5000)
     max_file_bytes: int = Field(default=65_536, ge=1024, le=262_144)
 
@@ -111,7 +137,8 @@ class Workspace(StrictModel):
                 or ".." in pattern.split("/")
             ):
                 raise ValueError("workspace patterns must be relative globs")
-        if len({check.name for check in self.checks}) != len(self.checks):
+        names = [check.name for check in [*self.checks, *self.protected_checks]]
+        if len(set(names)) != len(names):
             raise ValueError("workspace check names must be unique")
         return self
 
@@ -138,6 +165,8 @@ class Settings(StrictModel):
             if endpoint.pool is not None and endpoint.pool not in self.pools:
                 raise ValueError(f"endpoint {name} has an unknown pool")
         for name, workspace in self.workspaces.items():
+            if workspace.protected_checks and not workspace.opencode:
+                raise ValueError(f"workspace {name} requires OpenCode to run its protected checks")
             if workspace.opencode and self.sandbox is None:
                 raise ValueError(f"workspace {name} requires sandbox configuration")
             missing = set(workspace.endpoints) - self.endpoints.keys()
@@ -152,11 +181,16 @@ class Settings(StrictModel):
         policy = self.model_dump(exclude={"state_dir"})
         if policy["sandbox"] is None:
             del policy["sandbox"]
+        for endpoint in policy["endpoints"].values():
+            if not endpoint["openai_stream_usage"]:
+                del endpoint["openai_stream_usage"]
         for workspace in policy["workspaces"].values():
             if not workspace["opencode"]:
                 del workspace["opencode"]
             if not workspace["checks"]:
                 del workspace["checks"]
+            if not workspace["protected_checks"]:
+                del workspace["protected_checks"]
         canonical = json.dumps(policy, sort_keys=True)
         return hashlib.sha256(canonical.encode()).hexdigest()
 

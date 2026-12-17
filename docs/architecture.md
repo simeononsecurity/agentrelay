@@ -39,7 +39,7 @@ Sources for the upstream map. [MCP server](https://github.com/ccebelenski/locala
 
 ```mermaid
 flowchart LR
-    MCP["MCP clients over stdio"] --> Service["Validate request and pin commit"]
+    MCP["MCP clients over stdio"] --> Service["Validate job or batch and pin commit"]
     CLI["Local CLI"] --> Service
     Config["Operator-owned TOML"] --> Service
     Service <--> DB[("SQLite queue and artifacts")]
@@ -50,6 +50,7 @@ flowchart LR
     Loop <--> Docker["OpenCode container and stdio inference bridge"]
     Docker --> Verification["Separate offline verification container"]
     Verification --> DB
+    DB --> Scorecards["Endpoint scores and routing explanations"]
     Loop <--> Git["Approved commit and in-memory edits"]
     Loop --> A["OpenAI-compatible adapter"]
     Loop --> B["Anthropic-compatible adapter"]
@@ -86,15 +87,17 @@ The worker reads Git objects for the pinned commit. It never gives a path, proce
 
 ### Exposure and support boundaries
 
-The repo supports local stdio MCP, terminal monitoring, a built-in repository runner, and optional OpenCode 2.0.24 jobs. OpenCode runs in a container without network access and uses a narrow stdio inference bridge. Proposals use a second offline container for checks, and the same job stores the patch and check evidence. Both runners send task text and requested code to the selected inference provider on the workspace allowlist. [OpenCode operation and boundaries](opencode.md)
+The repo supports local stdio MCP, terminal monitoring, a built-in repository runner, and optional OpenCode 2.0.24 jobs. OpenCode runs in a container without network access and uses a narrow stdio inference bridge. Proposals run configured checks in offline containers. Protected checks compare separate base and candidate snapshots, and the job stores the patch, check evidence, and routing explanation. Both runners send task text and requested code to the selected inference provider on the workspace allowlist. [OpenCode operation and boundaries](opencode.md)
 
 ## Expansion priorities
 
 | Priority | Feature | Acceptance condition |
 | --- | --- | --- |
 | Shipped | Isolated OpenCode runner | A per-job container uses a disposable mount and resource limits. A narrow inference bridge holds provider keys on the host. A separate offline container verifies the patch. |
-| 2 | Shared fleet scheduling and routing evidence | Report queue wait, cooldowns, first-token latency, and provider health. Route against real evaluation results and keep an auditable reason for every choice. |
-| 3 | Parallel task batches and evaluation | Submit independent briefs against one base commit, detect overlapping patches, and compare quality and token usage across model routes on repeatable fixtures. |
+| Shipped | Route scorecards | Record queue and run times, token coverage, outcomes, and selection reasons. |
+| Shipped | Parallel batches | Pin all members to one commit and report shared files and path conflicts. |
+| Shipped | Protected acceptance checks | Run the same image-provided checker on the base and proposed tree and report the comparison. |
+| 2 | Evidence-aware scheduling | Route against evaluation results from comparable tasks and record the selection evidence. |
 | 4 | Authenticated remote MCP and fleet UI | Use Streamable HTTP with identity-bound workspace permissions, rate limits, auditable authorization, and read-only fleet views. Keep local stdio for desktop use. |
 | 5 | Lifecycle and budget controls | Add configurable completed-job retention, explicit artifact export, per-route budgets, and operator-controlled cleanup with documented idempotency expiry. |
 

@@ -1,0 +1,8 @@
+#!/usr/bin/python3 -I
+from pathlib import Path
+from sys import argv
+
+actual = Path("src/app.py").read_text().strip()
+expected = f"value = {argv[1]}"
+print(actual)
+raise SystemExit(0 if actual == expected else 9)

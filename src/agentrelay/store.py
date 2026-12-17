@@ -10,12 +10,15 @@ from uuid import uuid4
 
 from .domain import (
     CheckResult,
+    FailureKind,
     JobDetail,
     JobRequest,
     JobsPage,
     JobSummary,
     Patch,
+    ProtectedCheckResult,
     RelayError,
+    RouteDecision,
     Status,
     Usage,
 )
@@ -41,10 +44,18 @@ CREATE TABLE IF NOT EXISTS jobs (
     usage TEXT NOT NULL DEFAULT '{}',
     changed_paths TEXT NOT NULL DEFAULT '[]',
     checks TEXT NOT NULL DEFAULT '[]',
+    protected_checks TEXT NOT NULL DEFAULT '[]',
+    routing TEXT,
+    failure_kind TEXT,
     patch TEXT
 );
 CREATE INDEX IF NOT EXISTS job_queue ON jobs(status, submitted_at, id);
 CREATE INDEX IF NOT EXISTS job_recent ON jobs(submitted_at, id);
+"""
+
+ROUTE_INDEX = """
+CREATE INDEX IF NOT EXISTS job_route_started ON jobs(started_at, endpoint, model)
+WHERE started_at IS NOT NULL
 """
 
 SUMMARY_SQL = """
@@ -65,24 +76,36 @@ class Store:
             fcntl.flock(lock, fcntl.LOCK_EX)
             conn.execute("PRAGMA journal_mode = WAL")
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version == 2:
+            if version == 3:
                 return
+            if version not in {0, 1, 2}:
+                raise RelayError("job database schema is newer than this version of AgentRelay")
+            from .batches import BATCH_SCHEMA
+
             conn.execute("BEGIN IMMEDIATE")
             if version == 0:
                 for statement in SCHEMA.split(";"):
                     if statement.strip():
                         conn.execute(statement)
-            elif version == 1:
-                conn.execute("ALTER TABLE jobs ADD COLUMN checks TEXT NOT NULL DEFAULT '[]'")
             else:
-                raise RelayError("job database schema is newer than this version of AgentRelay")
-            conn.execute("PRAGMA user_version = 2")
+                if version == 1:
+                    conn.execute("ALTER TABLE jobs ADD COLUMN checks TEXT NOT NULL DEFAULT '[]'")
+                conn.execute(
+                    "ALTER TABLE jobs ADD COLUMN protected_checks TEXT NOT NULL DEFAULT '[]'"
+                )
+                conn.execute("ALTER TABLE jobs ADD COLUMN routing TEXT")
+                conn.execute("ALTER TABLE jobs ADD COLUMN failure_kind TEXT")
+            conn.execute(ROUTE_INDEX)
+            for statement in BATCH_SCHEMA:
+                conn.execute(statement)
+            conn.execute("PRAGMA user_version = 3")
             conn.commit()
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(self.path, timeout=2, isolation_level=None)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
         try:
             yield conn
         finally:
@@ -124,28 +147,39 @@ class Store:
                 >= limit
             ):
                 raise RelayError("job queue is full; wait for jobs to start or cancel queued work")
-            job_id = uuid4().hex
-            conn.execute(
-                "INSERT INTO jobs(id, request_id, request, mode, workspace, status, "
-                "fingerprint, commit_sha, submitted_at) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?)",
-                (
-                    job_id,
-                    request.request_id,
-                    request.model_dump_json(),
-                    request.mode,
-                    request.workspace,
-                    fingerprint,
-                    commit,
-                    time.time(),
-                ),
-            )
+            job_id = self.insert_queued(conn, request, fingerprint, commit)
             conn.commit()
+        return job_id
+
+    @staticmethod
+    def insert_queued(
+        conn: sqlite3.Connection,
+        request: JobRequest,
+        fingerprint: str,
+        commit: str | None,
+    ) -> str:
+        job_id = uuid4().hex
+        conn.execute(
+            "INSERT INTO jobs(id, request_id, request, mode, workspace, status, "
+            "fingerprint, commit_sha, submitted_at) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?)",
+            (
+                job_id,
+                request.request_id,
+                request.model_dump_json(),
+                request.mode,
+                request.workspace,
+                fingerprint,
+                commit,
+                time.time(),
+            ),
+        )
         return job_id
 
     def job(self, job_id: str) -> JobDetail:
         with self.connect() as conn:
             row = conn.execute(
-                f"SELECT {SUMMARY_SQL}, request, result, error, usage, changed_paths, checks "
+                f"SELECT {SUMMARY_SQL}, request, result, error, usage, changed_paths, checks, "
+                "protected_checks, routing, failure_kind "
                 "FROM jobs WHERE id = ?",
                 (job_id,),
             ).fetchone()
@@ -156,6 +190,9 @@ class Store:
         values["usage"] = Usage.model_validate_json(values["usage"])
         values["changed_paths"] = json.loads(values["changed_paths"])
         values["checks"] = json.loads(values["checks"])
+        values["protected_checks"] = json.loads(values["protected_checks"])
+        if values["routing"] is not None:
+            values["routing"] = RouteDecision.model_validate_json(values["routing"])
         return JobDetail(
             **values,
             runner=request.runner,
@@ -193,7 +230,8 @@ class Store:
     def get_patch(self, job_id: str) -> Patch:
         with self.connect() as conn:
             row = conn.execute(
-                "SELECT commit_sha, patch, checks FROM jobs WHERE id = ?", (job_id,)
+                "SELECT commit_sha, patch, checks, protected_checks FROM jobs WHERE id = ?",
+                (job_id,),
             ).fetchone()
         if row is None:
             raise RelayError("unknown job ID")
@@ -204,6 +242,7 @@ class Store:
             commit=row["commit_sha"],
             patch=row["patch"],
             checks=json.loads(row["checks"]),
+            protected_checks=json.loads(row["protected_checks"]),
         )
 
     def pending(self) -> list[sqlite3.Row]:
@@ -213,12 +252,24 @@ class Store:
                 "ORDER BY submitted_at, id"
             ).fetchall()
 
-    def claim(self, job_id: str, endpoint: str, model: str) -> bool:
+    def claim(
+        self,
+        job_id: str,
+        endpoint: str,
+        model: str,
+        routing: RouteDecision | None = None,
+    ) -> bool:
         with self.connect() as conn:
             change = conn.execute(
-                "UPDATE jobs SET status = 'running', endpoint = ?, model = ?, started_at = ? "
-                "WHERE id = ? AND status = 'queued'",
-                (endpoint, model, time.time(), job_id),
+                "UPDATE jobs SET status = 'running', endpoint = ?, model = ?, started_at = ?, "
+                "routing = ? WHERE id = ? AND status = 'queued'",
+                (
+                    endpoint,
+                    model,
+                    time.time(),
+                    routing.model_dump_json() if routing else None,
+                    job_id,
+                ),
             )
             return change.rowcount == 1
 
@@ -248,7 +299,8 @@ class Store:
                 "UPDATE jobs SET status = CASE WHEN cancel_requested THEN 'cancelled' "
                 "ELSE 'interrupted' END, finished_at = ?, "
                 "error = CASE WHEN cancel_requested THEN NULL "
-                "ELSE 'worker stopped before finishing' END "
+                "ELSE 'worker stopped before finishing' END, "
+                "failure_kind = CASE WHEN cancel_requested THEN NULL ELSE 'worker' END "
                 "WHERE status = 'running'",
                 (time.time(),),
             )
@@ -256,7 +308,8 @@ class Store:
     def reject(self, job_id: str, message: str) -> None:
         with self.connect() as conn:
             conn.execute(
-                "UPDATE jobs SET status = 'failed', error = ?, finished_at = ? "
+                "UPDATE jobs SET status = 'failed', error = ?, finished_at = ?, "
+                "failure_kind = 'policy' "
                 "WHERE id = ? AND status = 'queued'",
                 (message, time.time(), job_id),
             )
@@ -272,6 +325,8 @@ class Store:
         patch: str | None = None,
         paths: list[str] | None = None,
         checks: list[CheckResult] | None = None,
+        protected_checks: list[ProtectedCheckResult] | None = None,
+        failure_kind: FailureKind | None = None,
     ) -> None:
         with self.connect() as conn:
             conn.execute(
@@ -282,7 +337,9 @@ class Store:
                     error = CASE WHEN cancel_requested THEN NULL ELSE ? END,
                     patch = CASE WHEN cancel_requested THEN NULL ELSE ? END,
                     changed_paths = CASE WHEN cancel_requested THEN '[]' ELSE ? END,
-                    checks = CASE WHEN cancel_requested THEN '[]' ELSE ? END
+                    checks = CASE WHEN cancel_requested THEN '[]' ELSE ? END,
+                    protected_checks = CASE WHEN cancel_requested THEN '[]' ELSE ? END,
+                    failure_kind = CASE WHEN cancel_requested THEN NULL ELSE ? END
                 WHERE id = ? AND status = 'running'
                 """,
                 (
@@ -294,6 +351,8 @@ class Store:
                     patch,
                     json.dumps(paths or []),
                     json.dumps([check.model_dump() for check in checks or []]),
+                    json.dumps([check.model_dump() for check in protected_checks or []]),
+                    failure_kind,
                     job_id,
                 ),
             )

@@ -10,10 +10,12 @@ from typing import Any
 import httpx
 from pydantic import ValidationError
 
-from .domain import CheckResult, JobRequest, RelayError, Usage
+from .domain import CheckResult, JobRequest, ProtectedCheckResult, RelayError, Usage
 from .providers import Provider, ProviderError, ToolCall
-from .sandbox import run_opencode
+from .routing import select_route
+from .sandbox import SandboxError, run_opencode
 from .service import Relay, Route
+from .stream_usage import TokenTotals, record_usage
 from .workspace import Snapshot
 
 LOG = logging.getLogger(__name__)
@@ -117,37 +119,19 @@ class Worker:
                 )
                 continue
             request = JobRequest.model_validate_json(row["request"])
-            routes = [
-                route
-                for route in self.relay.routes(request)
-                if route.config.key_env is None or route.config.key()
-            ]
-            if not routes:
+            route, decision, has_credential = select_route(
+                request,
+                self.relay.routes(request),
+                occupied,
+                occupied_pools,
+                self.settings.pools,
+                self.cooldown_until,
+                time.monotonic(),
+            )
+            if not has_credential:
                 self.store.reject(job_id, "no eligible route has a worker credential; check config")
                 continue
-            available = [
-                route
-                for route in routes
-                if occupied[route.endpoint] < route.config.capacity
-                and self.cooldown_until.get(route.endpoint, 0) <= time.monotonic()
-                and (
-                    route.config.pool is None
-                    or occupied_pools[route.config.pool]
-                    < self.settings.pools[route.config.pool].capacity
-                )
-            ]
-            if not available:
-                continue
-            route = min(
-                available,
-                key=lambda route: (
-                    route.config.priority,
-                    occupied[route.endpoint] / route.config.capacity,
-                    route.endpoint,
-                    route.model,
-                ),
-            )
-            if not self.store.claim(job_id, route.endpoint, route.model):
+            if route is None or not self.store.claim(job_id, route.endpoint, route.model, decision):
                 continue
             task = asyncio.create_task(
                 self.execute(job_id, request, row["commit_sha"], route, clients[route.endpoint])
@@ -177,6 +161,7 @@ class Worker:
                     snapshot = await Snapshot.open(workspace, commit, request.mode == "propose")
                 provider = Provider(client, route.config)
                 checks: list[CheckResult] = []
+                protected_checks: list[ProtectedCheckResult] = []
                 if request.runner == "opencode":
                     if snapshot is None or self.settings.sandbox is None:
                         raise RelayError("OpenCode requires an approved sandbox and workspace")
@@ -192,24 +177,56 @@ class Worker:
                         self.settings.max_runtime_s,
                     )
                     result, patch, checks = proposal.text, proposal.patch, proposal.checks
+                    protected_checks = proposal.protected_checks
                 else:
                     result = await self.agent(request, route, provider, snapshot, usage)
                     patch = await snapshot.patch() if snapshot else None
                 paths = sorted(snapshot.changes) if snapshot else []
         except asyncio.CancelledError:
-            self.store.finish(job_id, "interrupted", usage, error="worker stopped before finishing")
+            self.store.finish(
+                job_id,
+                "interrupted",
+                usage,
+                error="worker stopped before finishing",
+                failure_kind="worker",
+            )
             raise
         except TimeoutError:
-            self.store.finish(job_id, "failed", usage, error="job exceeded its time limit")
-        except RelayError as error:
-            if isinstance(error, ProviderError) and error.cooldown:
+            self.store.finish(
+                job_id,
+                "failed",
+                usage,
+                error="job exceeded its time limit",
+                failure_kind="timeout",
+            )
+        except ProviderError as error:
+            if error.cooldown:
                 self.cooldown_until[route.endpoint] = time.monotonic() + self.settings.cooldown_s
-            self.store.finish(job_id, "failed", usage, error=str(error))
+            self.store.finish(job_id, "failed", usage, error=str(error), failure_kind="provider")
+        except RelayError as error:
+            self.store.finish(
+                job_id,
+                "failed",
+                usage,
+                error=str(error),
+                failure_kind="sandbox" if isinstance(error, SandboxError) else "policy",
+            )
         except Exception as error:
             LOG.error("job %s internal failure (%s)", job_id, type(error).__name__)
-            self.store.finish(job_id, "failed", usage, error="internal worker failure")
+            self.store.finish(
+                job_id,
+                "failed",
+                usage,
+                error="internal worker failure",
+                failure_kind="worker",
+            )
         else:
             failed_checks = [check.name for check in checks if check.outcome != "passed"]
+            failed_checks.extend(
+                f"{check.name} ({check.comparison})"
+                for check in protected_checks
+                if check.comparison not in {"passed_both", "fixed"}
+            )
             error = (
                 "verification did not pass: " + ", ".join(failed_checks) if failed_checks else None
             )
@@ -221,7 +238,9 @@ class Worker:
                 patch=patch,
                 paths=paths,
                 checks=checks,
+                protected_checks=protected_checks,
                 error=error,
+                failure_kind="verification" if failed_checks else None,
             )
 
     async def agent(
@@ -237,14 +256,12 @@ class Worker:
         messages: list[dict[str, Any]] = [{"role": "user", "content": request.task}]
         for _ in range(self.settings.max_turns if snapshot else 1):
             usage.requests += 1
-            turn = await provider.turn(route.model, system, messages, tools)
-            for field in ("input_tokens", "output_tokens"):
-                count = getattr(turn, field)
-                previous = getattr(usage, field)
-                if count is not None and (usage.requests == 1 or previous is not None):
-                    setattr(usage, field, (previous or 0) + count)
-                else:
-                    setattr(usage, field, None)
+            counts: TokenTotals = (None, None)
+            try:
+                turn = await provider.turn(route.model, system, messages, tools)
+                counts = (turn.input_tokens, turn.output_tokens)
+            finally:
+                record_usage(usage, counts)
             if not turn.calls:
                 if not turn.text.strip():
                     raise RelayError("model returned an empty result")
