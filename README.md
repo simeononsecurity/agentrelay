@@ -2,7 +2,7 @@
 
 Delegate coding jobs to multiple AI endpoints through MCP. Run jobs in parallel, review Git patches, and rerun protected checks before applying a combined change.
 
-[Quick start](#quick-start) · [Demos](#demos) · [MCP tools](#mcp-tools) · [Release guide](docs/release-0.2.md)
+[Quick start](#quick-start) · [Demos](#demos) · [MCP tools](#mcp-tools) · [Docker service](docs/mcp-container.md) · [Release guide](docs/release-0.2.md)
 
 ## Demos
 
@@ -31,6 +31,7 @@ AgentRelay merges edits to separate lines, runs the same protected check on the 
 | Model scorecards | Reports queue time, run time, provider-reported tokens, failures, and check pass rates. Optional benchmark routing uses matched rounds. |
 | Workspace controls | Scopes paths and endpoints, limits concurrent jobs and daily budgets, and expires configured payloads. |
 | MCP transports | Serves local stdio or opt-in Streamable HTTP with per-client workspace permissions and audit history. |
+| MCP service image | Run the HTTP listener in Docker with a shared local queue and a separate worker. |
 
 ## Quick start
 
@@ -133,6 +134,7 @@ Use a stable `request_id` for safe submission retries. See the [complete tool li
 
 | Guide | Covers |
 | --- | --- |
+| [Docker service](docs/mcp-container.md) | Run the authenticated HTTP listener and choose a GHCR tag. |
 | [OpenCode setup](docs/opencode.md) | Build the sandbox image and run repository or protected checks. |
 | [Batches and scorecards](docs/batches-and-scorecards.md) | Compare routes, review overlaps, and read benchmark results. |
 | [Release guide](docs/release-0.2.md) | Combine patches, configure budgets and retention, or enable remote MCP. |

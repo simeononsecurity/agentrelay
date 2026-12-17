@@ -1,0 +1,132 @@
+name: MCP service image
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/mcp-image.yml
+      - Dockerfile.mcp
+      - Dockerfile.mcp.dockerignore
+      - README.md
+      - pyproject.toml
+      - uv.lock
+      - src/agentrelay/**
+      - tests/test_mcp_container.py
+      - tests/test_integration.py
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Smoke test (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: amd64
+            runner: ubuntu-24.04
+          - platform: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.17"
+          require-checksums: true
+          enable-cache: false
+          python-version: "3.13"
+      - name: Build the MCP service image
+        run: docker build --file Dockerfile.mcp --tag agentrelay-mcp:smoke .
+      - name: Test authenticated MCP and the shared worker queue
+        env:
+          AGENTRELAY_MCP_SMOKE_IMAGE: agentrelay-mcp:smoke
+        run: uv run --locked pytest tests/test_mcp_container.py
+
+  publish:
+    name: Publish to GHCR
+    if: github.event_name == 'push'
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Select the image tag
+        id: tag
+        shell: bash
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}-mcp"
+          tag=latest-dev
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tag="$GITHUB_REF_NAME"
+            version='(0|[1-9][0-9]*)'
+            if [[ ! "$tag" =~ ^v$version\.$version\.$version(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ || ${#tag} -gt 128 ]]; then
+              echo "Expected a release tag such as v1.2.3 or v1.2.3-rc.1" >&2
+              exit 1
+            fi
+          fi
+          {
+            printf 'image=%s\n' "$image"
+            printf 'version=%s\n' "$tag"
+            printf 'ref=%s:%s\n' "$image" "$tag"
+          } >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push the tested release or development image
+        id: publish
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile.mcp
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.tag.outputs.ref }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.tag.outputs.version }}
+          sbom: true
+          provenance: mode=max
+      - name: Update latest for the highest stable tag
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE: ${{ steps.tag.outputs.image }}
+          IMAGE_DIGEST: ${{ steps.publish.outputs.digest }}
+          RELEASE_TAG: ${{ steps.tag.outputs.version }}
+        shell: bash
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            exit 0
+          fi
+          latest_tag=$(
+            gh api --paginate "repos/$GITHUB_REPOSITORY/tags?per_page=100" --jq '.[].name' |
+              grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' |
+              sort -V |
+              tail -n 1
+          )
+          if [[ "$latest_tag" == "$RELEASE_TAG" ]]; then
+            docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE@$IMAGE_DIGEST"
+          fi

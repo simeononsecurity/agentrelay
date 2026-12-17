@@ -1,0 +1,8 @@
+*
+!Dockerfile.mcp
+!pyproject.toml
+!uv.lock
+!README.md
+!src/
+!src/agentrelay/
+!src/agentrelay/**/*.py
