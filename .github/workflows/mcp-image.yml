@@ -15,12 +15,18 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing version tag to build and publish
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -39,10 +45,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.13.17"
+          version: latest-known
           require-checksums: true
           enable-cache: false
           python-version: "3.13"
@@ -55,7 +62,7 @@ jobs:
 
   publish:
     name: Publish to GHCR
-    if: github.event_name == 'push'
+    if: github.event_name != 'pull_request'
     needs: verify
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -65,25 +72,32 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
           persist-credentials: false
       - name: Select the image tag
         id: tag
+        env:
+          REQUESTED_TAG: ${{ inputs.release_tag }}
         shell: bash
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}-mcp"
           tag=latest-dev
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            tag="$GITHUB_REF_NAME"
+          release=false
+          if [[ "$GITHUB_REF_TYPE" == tag || -n "$REQUESTED_TAG" ]]; then
+            tag="${REQUESTED_TAG:-$GITHUB_REF_NAME}"
             version='(0|[1-9][0-9]*)'
             if [[ ! "$tag" =~ ^v$version\.$version\.$version(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ || ${#tag} -gt 128 ]]; then
               echo "Expected a release tag such as v1.2.3 or v1.2.3-rc.1" >&2
               exit 1
             fi
+            release=true
           fi
           {
             printf 'image=%s\n' "$image"
             printf 'version=%s\n' "$tag"
             printf 'ref=%s:%s\n' "$image" "$tag"
+            printf 'revision=%s\n' "$(git rev-parse HEAD)"
+            printf 'release=%s\n' "$release"
           } >> "$GITHUB_OUTPUT"
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
         with:
@@ -105,12 +119,12 @@ jobs:
           tags: ${{ steps.tag.outputs.ref }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.revision=${{ steps.tag.outputs.revision }}
             org.opencontainers.image.version=${{ steps.tag.outputs.version }}
           sbom: true
           provenance: mode=max
       - name: Update latest for the highest stable tag
-        if: github.ref_type == 'tag'
+        if: steps.tag.outputs.release == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           IMAGE: ${{ steps.tag.outputs.image }}

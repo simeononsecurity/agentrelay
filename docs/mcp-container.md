@@ -19,6 +19,8 @@ Use the version tag or registry digest for deployments. GitHub Packages manages 
 
 Release tags need to point to a commit containing the publishing workflow.
 
+To retry publishing an existing tag with the current workflow, run **MCP service image** from the Actions tab on `main` and enter the tag. Both smoke tests and image builds use the tagged source.
+
 To try the image before publishing, run `docker build -f Dockerfile.mcp -t agentrelay-mcp:local .` and use `agentrelay-mcp:local` in the run command.
 
 ## Prepare the host
