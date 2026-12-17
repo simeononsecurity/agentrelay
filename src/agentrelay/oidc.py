@@ -45,12 +45,17 @@ class OIDCVerifier:
             if not isinstance(item, dict):
                 raise ValueError("invalid JWKS entry")
             kid = item.get("kid")
+            operations = item.get("key_ops")
             if (
                 not isinstance(kid, str)
                 or not 1 <= len(kid) <= 200
                 or item.get("kty") != "RSA"
                 or item.get("use", "sig") != "sig"
                 or item.get("alg", "RS256") != "RS256"
+                or (
+                    "key_ops" in item
+                    and (not isinstance(operations, list) or "verify" not in operations)
+                )
             ):
                 continue
             if kid in keys:

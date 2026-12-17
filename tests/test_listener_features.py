@@ -199,7 +199,12 @@ def test_oidc_job_and_batch_ownership(tmp_path, monkeypatch):
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     untrusted_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     jwk = {**jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key(), as_dict=True), "kid": "test-key"}
-    keys = [jwk]
+    encryption_jwk = {
+        **jwt.algorithms.RSAAlgorithm.to_jwk(untrusted_key.public_key(), as_dict=True),
+        "kid": "encryption-only",
+        "key_ops": ["encrypt"],
+    }
+    keys = [jwk, encryption_jwk]
     key_requests = []
     http_client = httpx.AsyncClient
 
@@ -247,6 +252,7 @@ def test_oidc_job_and_batch_ownership(tmp_path, monkeypatch):
                 token("alice", iss=RESOURCE),
                 token("alice", exp=0),
                 token("alice", signing_key=untrusted_key),
+                token("alice", kid="encryption-only", signing_key=untrusted_key),
             ):
                 denied = await http.post(
                     RESOURCE, headers={"Authorization": f"Bearer {invalid}"}, json={}
@@ -305,6 +311,7 @@ def test_oidc_job_and_batch_ownership(tmp_path, monkeypatch):
                 {
                     **jwt.algorithms.RSAAlgorithm.to_jwk(untrusted_key.public_key(), as_dict=True),
                     "kid": "new-key",
+                    "key_ops": ["verify"],
                 }
             ]
             app.oidc.refresh_after = 0

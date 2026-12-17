@@ -2,7 +2,7 @@
 
 Delegate coding jobs to multiple AI endpoints through MCP. Run jobs in parallel, review Git patches, and rerun protected checks before applying a combined change.
 
-[Quick start](#quick-start) · [Demos](#demos) · [MCP tools](#mcp-tools) · [Docker service](docs/mcp-container.md) · [Release guide](docs/release-0.2.md)
+[Quick start](#quick-start) · [Demos](#demos) · [MCP tools](#mcp-tools) · [Docker service](docs/mcp-container.md) · [Release notes](docs/release-0.3.md)
 
 ## Demos
 
@@ -138,7 +138,8 @@ Use a stable `request_id` for safe submission retries. See the [complete tool li
 | [Service operations](docs/service-operations.md) | Configure health probes, live progress, OIDC, and distributed workers. |
 | [OpenCode setup](docs/opencode.md) | Build the sandbox image and run repository or protected checks. |
 | [Batches and scorecards](docs/batches-and-scorecards.md) | Compare routes, review overlaps, and read benchmark results. |
-| [Release guide](docs/release-0.2.md) | Combine patches, configure budgets and retention, or enable remote MCP. |
+| [0.3 release notes](docs/release-0.3.md) | Review service and worker changes and plan an upgrade. |
+| [0.2 release guide](docs/release-0.2.md) | Combine patches, configure budgets and retention, or enable remote MCP. |
 | [Architecture](docs/architecture.md) | Review components, design decisions, and the LocalAgents comparison. |
 
 ```sh
