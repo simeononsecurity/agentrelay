@@ -1,6 +1,5 @@
 import json
 import sqlite3
-import time
 from itertools import combinations
 from typing import TYPE_CHECKING, Annotated, Literal
 from uuid import uuid4
@@ -172,17 +171,23 @@ class BatchService:
         self.store = relay.store
 
     @staticmethod
-    def _existing(conn: sqlite3.Connection, request: BatchRequest) -> str | None:
+    def _existing(
+        conn: sqlite3.Connection,
+        request: BatchRequest,
+        owner: str | None,
+    ) -> str | None:
         if request.request_id is None:
             return None
         from .store import payload_digest
 
         row = conn.execute(
-            "SELECT id, request, request_digest FROM batches WHERE request_id = ?",
+            "SELECT id, request, request_digest, owner FROM batches WHERE request_id = ?",
             (request.request_id,),
         ).fetchone()
         if row is None:
             return None
+        if row["owner"] != owner:
+            raise RelayError("request_id already belongs to a different batch")
         saved = row["request_digest"]
         matches = (
             payload_digest(request.model_dump_json()) == saved
@@ -193,9 +198,9 @@ class BatchService:
             raise RelayError("request_id already belongs to a different batch")
         return row["id"]
 
-    async def submit(self, request: BatchRequest) -> BatchReport:
+    async def submit(self, request: BatchRequest, *, owner: str | None = None) -> BatchReport:
         with self.store.connect() as conn:
-            existing = self._existing(conn, request)
+            existing = self._existing(conn, request, owner)
         if existing is not None:
             return self.status(existing)
 
@@ -210,13 +215,20 @@ class BatchService:
                 raise RelayError(f"batch item {position}: {error}") from error
         commit = await current_commit(self.relay.settings.workspaces[request.workspace])
 
-        batch_id = self.insert(request, jobs, commit)
+        batch_id = self.insert(request, jobs, commit, owner=owner)
         return self.status(batch_id)
 
-    def insert(self, request: BatchRequest, jobs: list[JobRequest], commit: str) -> str:
+    def insert(
+        self,
+        request: BatchRequest,
+        jobs: list[JobRequest],
+        commit: str,
+        *,
+        owner: str | None = None,
+    ) -> str:
         with self.store.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            existing = self._existing(conn, request)
+            existing = self._existing(conn, request, owner)
             if existing is not None:
                 return existing
             queued = conn.execute("SELECT COUNT(*) FROM jobs WHERE status = 'queued'").fetchone()[0]
@@ -225,19 +237,23 @@ class BatchService:
 
             batch_id = uuid4().hex
             conn.execute(
-                "INSERT INTO batches(id, request_id, request, workspace, commit_sha, submitted_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO batches(id, request_id, request, workspace, "
+                "commit_sha, submitted_at, owner) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (
                     batch_id,
                     request.request_id,
                     request.model_dump_json(),
                     request.workspace,
                     commit,
-                    time.time(),
+                    self.store.database_now(conn),
+                    owner,
                 ),
             )
             for position, (item, job) in enumerate(zip(request.items, jobs, strict=True), 1):
-                job_id = self.store.insert_queued(conn, job, self.relay.fingerprint, commit)
+                job_id = self.store.insert_queued(
+                    conn, job, self.relay.fingerprint, commit, owner=owner
+                )
                 conn.execute(
                     "INSERT INTO batch_jobs(batch_id, job_id, position, label) VALUES (?, ?, ?, ?)",
                     (batch_id, job_id, position, item.label),

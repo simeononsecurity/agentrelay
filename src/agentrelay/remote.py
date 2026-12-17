@@ -5,19 +5,22 @@ import hashlib
 import hmac
 import os
 import re
+import sqlite3
 import time
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
+from urllib.parse import urlsplit
 
 import uvicorn
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel
-from starlette.responses import Response
+from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .domain import RelayError
+from .oidc import OIDCVerifier
 from .remote_config import RemoteConfig, canonical_authority, canonical_origin
 
 if TYPE_CHECKING:
@@ -49,6 +52,7 @@ class RemotePrincipal:
     workspaces: frozenset[str]
     can_submit: bool
     can_cancel: bool
+    owner: str | None = None
 
 
 _CLIENT: ContextVar[RemotePrincipal | None] = ContextVar("agentrelay_remote_client", default=None)
@@ -158,14 +162,16 @@ def singleton(headers: list[tuple[bytes, bytes]], name: bytes) -> bytes | None:
 
 
 class RemoteTransport:
-    def __init__(self, app: ASGIApp, config: RemoteConfig):
+    def __init__(self, app: ASGIApp, config: RemoteConfig, store: Store | None = None):
         self.app = app
         self.config = config
         self.hosts = config.host_allowlist()
         self.origins = frozenset(map(canonical_origin, config.allowed_origins))
         self.clients = configured_clients(config)
+        self.store = store
+        self.oidc = OIDCVerifier(config.oidc) if config.oidc else None
 
-    def verify(self, scope: Scope) -> RemotePrincipal:
+    def verify_authority(self, scope: Scope) -> None:
         headers = scope.get("headers", [])
         host = singleton(headers, b"host")
         origin = singleton(headers, b"origin")
@@ -179,15 +185,31 @@ class RemoteTransport:
                 raise RequestDenied(403, "origin is not allowed")
         except ValueError:
             raise RequestDenied(403, "origin is not allowed") from None
+
+    async def verify(self, scope: Scope) -> RemotePrincipal:
+        self.verify_authority(scope)
+        headers = scope.get("headers", [])
         authorization = singleton(headers, b"authorization") or b""
         scheme, _, secret = authorization.partition(b" ")
-        if scheme.lower() != b"bearer" or not _SECRET.fullmatch(secret):
+        if scheme.lower() != b"bearer":
             raise RequestDenied(401, "bearer authentication required")
-        supplied = hashlib.sha256(secret).digest()
         verified = None
-        for expected, client in self.clients:
-            if hmac.compare_digest(supplied, expected):
-                verified = client
+        if _SECRET.fullmatch(secret):
+            supplied = hashlib.sha256(secret).digest()
+            for expected, client in self.clients:
+                if hmac.compare_digest(supplied, expected):
+                    verified = client
+        if verified is None and self.oidc:
+            identity = await self.oidc.authenticate(secret)
+            if identity is not None:
+                policy = identity.policy
+                verified = RemotePrincipal(
+                    f"oidc.{identity.alias}.{identity.owner[:32]}",
+                    frozenset(policy.workspaces),
+                    policy.can_submit,
+                    policy.can_cancel,
+                    identity.owner,
+                )
         if verified is None:
             raise RequestDenied(401, "bearer authentication required")
         return verified
@@ -217,13 +239,22 @@ class RemoteTransport:
             if scope["type"] == "websocket":
                 await send({"type": "websocket.close", "code": 1008})
             return
+        if scope["path"] in {"/livez", "/readyz"}:
+            await self.health(scope, receive, send)
+            return
+        if self.oidc and scope["path"] in {
+            "/.well-known/oauth-protected-resource",
+            "/.well-known/oauth-protected-resource/mcp",
+        }:
+            await self.resource_metadata(scope, receive, send)
+            return
         if scope["path"] != "/mcp":
             await Response(status_code=404, headers={"Cache-Control": "no-store"})(
                 scope, receive, send
             )
             return
         try:
-            principal = self.verify(scope)
+            principal = await self.verify(scope)
             if scope["method"] != "POST":
                 raise RequestDenied(405, "this endpoint accepts POST requests")
             headers = scope.get("headers", [])
@@ -241,6 +272,12 @@ class RemoteTransport:
             headers = {"Cache-Control": "no-store"}
             if rejection.status == 401:
                 headers["WWW-Authenticate"] = 'Bearer realm="AgentRelay"'
+                if self.oidc:
+                    authority = urlsplit(self.oidc.config.resource).netloc
+                    resource_metadata = (
+                        f"https://{authority}/.well-known/oauth-protected-resource/mcp"
+                    )
+                    headers["WWW-Authenticate"] += f', resource_metadata="{resource_metadata}"'
             if rejection.status == 405:
                 headers["Allow"] = "POST"
             await Response(
@@ -281,6 +318,60 @@ class RemoteTransport:
         finally:
             _CLIENT.reset(context)
 
+    async def resource_metadata(self, scope: Scope, receive: Receive, send: Send) -> None:
+        assert self.oidc is not None
+        headers = {"Cache-Control": "no-store"}
+        try:
+            self.verify_authority(scope)
+            if scope["method"] != "GET":
+                headers["Allow"] = "GET"
+                raise RequestDenied(405, "metadata accepts GET")
+        except RequestDenied as rejection:
+            await Response(status_code=rejection.status, headers=headers)(scope, receive, send)
+            return
+        await JSONResponse(
+            {
+                "resource": self.oidc.config.resource,
+                "authorization_servers": [self.oidc.config.issuer],
+                "bearer_methods_supported": ["header"],
+                "scopes_supported": [self.oidc.config.scope],
+            },
+            headers=headers,
+        )(scope, receive, send)
+
+    async def health(self, scope: Scope, receive: Receive, send: Send) -> None:
+        headers = {"Cache-Control": "no-store"}
+        try:
+            self.verify_authority(scope)
+            if scope["method"] not in {"GET", "HEAD"}:
+                raise RequestDenied(405, "health checks accept GET and HEAD")
+        except RequestDenied as rejection:
+            if rejection.status == 405:
+                headers["Allow"] = "GET, HEAD"
+            await Response(status_code=rejection.status, headers=headers)(scope, receive, send)
+            return
+        checks = {"listener": True}
+        if scope["path"] == "/readyz":
+            try:
+                checks.update(
+                    await asyncio.to_thread(
+                        self.store.readiness,
+                        self.config.worker_timeout_s,
+                        self.config.ready_max_queue_age_s,
+                    )
+                    if self.store
+                    else {"database": False}
+                )
+            except (OSError, sqlite3.Error):
+                checks["database"] = False
+        status = 200 if all(checks.values()) else 503
+        response = (
+            Response(status_code=status, headers=headers)
+            if scope["method"] == "HEAD"
+            else JSONResponse(checks, status_code=status, headers=headers)
+        )
+        await response(scope, receive, send)
+
 
 def create_remote_app(
     server: FastMCP, config: RemoteConfig, store: Store | None = None
@@ -290,14 +381,14 @@ def create_remote_app(
             conn.execute("SELECT id FROM remote_audit LIMIT 0")
     server.settings.debug = False
     server.settings.stateless_http = True
-    server.settings.json_response = True
+    server.settings.json_response = not config.stream_progress
     server.settings.streamable_http_path = "/mcp"
     server.settings.max_request_body_size = config.max_request_bytes
     # The outer transport already validates all authority and origin headers.
     server.settings.transport_security = TransportSecuritySettings(
         enable_dns_rebinding_protection=False
     )
-    return RemoteTransport(server.streamable_http_app(), config)
+    return RemoteTransport(server.streamable_http_app(), config, store)
 
 
 def run_remote(server: FastMCP, config: RemoteConfig, store: Store | None = None) -> None:

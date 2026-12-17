@@ -21,7 +21,8 @@ def expire_payloads(store: "Store", settings: "Settings", now: float | None = No
         if workspace.retention_days is None:
             continue
         with store.connect() as conn:
-            conn.execute("PRAGMA secure_delete = ON")
+            if not store.distributed:
+                conn.execute("PRAGMA secure_delete = ON")
             conn.execute("BEGIN IMMEDIATE")
             rows = conn.execute(
                 """
@@ -81,6 +82,7 @@ def expire_payloads(store: "Store", settings: "Settings", now: float | None = No
                     )
             conn.commit()
             if rows:
-                conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                if not store.distributed:
+                    conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
             total += len(rows)
     return total

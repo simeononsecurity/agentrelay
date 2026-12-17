@@ -16,8 +16,8 @@ BUDGET_SCHEMA = (
     CREATE TABLE IF NOT EXISTS budget_days (
         workspace TEXT NOT NULL,
         day TEXT NOT NULL,
-        tokens INTEGER NOT NULL,
-        spend_micros INTEGER NOT NULL,
+        tokens BIGINT NOT NULL,
+        spend_micros BIGINT NOT NULL,
         PRIMARY KEY (workspace, day)
     )
     """,

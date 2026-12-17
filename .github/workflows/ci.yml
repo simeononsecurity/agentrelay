@@ -88,3 +88,35 @@ jobs:
         run: |
           uv run --locked pytest --basetemp "$RUNNER_TEMP/agentrelay-smoke" \
             tests/test_docker_smoke.py tests/test_combined.py
+
+  postgres:
+    name: PostgreSQL worker leases
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+        env:
+          POSTGRES_DB: agentrelay_test
+          POSTGRES_PASSWORD: local_ci_only
+        ports:
+          - "5432/tcp"
+        options: >-
+          --health-cmd "pg_isready -U postgres -d agentrelay_test"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: latest-known
+          require-checksums: true
+          enable-cache: false
+          python-version: "3.13"
+      - name: Test positional routing, shared capacity, and expired-lease fencing
+        env:
+          AGENTRELAY_TEST_POSTGRES_DSN: "postgresql://postgres:local_ci_only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/agentrelay_test"
+        run: uv run --locked --extra postgres pytest tests/test_postgres_queue.py

@@ -181,15 +181,44 @@ class Settings(StrictModel):
     endpoints: dict[Name, Endpoint] = Field(min_length=1, max_length=32)
     sandbox: Sandbox | None = None
     remote: RemoteConfig | None = None
+    postgres_dsn_env: EnvName | None = None
+    worker_endpoints: list[Name] | None = Field(default=None, max_length=32)
+    worker_workspaces: list[Name] | None = Field(default=None, max_length=64)
+    worker_runners: list[Literal["builtin", "opencode"]] = Field(
+        default_factory=lambda: ["builtin", "opencode"],
+        min_length=1,
+        max_length=2,
+    )
     pools: dict[Name, Pool] = Field(default_factory=dict, max_length=32)
     workspaces: dict[Name, Workspace] = Field(default_factory=dict, max_length=64)
 
     @model_validator(mode="after")
     def check_links(self) -> "Settings":
+        if self.postgres_dsn_env and (
+            self.postgres_dsn_env in {endpoint.key_env for endpoint in self.endpoints.values()}
+            or (
+                self.remote
+                and self.postgres_dsn_env
+                in {client.token_env for client in self.remote.clients.values()}
+            )
+        ):
+            raise ValueError("the PostgreSQL DSN environment variable must be dedicated")
+        if self.worker_endpoints is not None and set(self.worker_endpoints) - self.endpoints.keys():
+            raise ValueError("worker_endpoints includes an unknown endpoint")
+        if (
+            self.worker_workspaces is not None
+            and set(self.worker_workspaces) - self.workspaces.keys()
+        ):
+            raise ValueError("worker_workspaces includes an unknown workspace")
         for name, endpoint in self.endpoints.items():
             if endpoint.pool is not None and endpoint.pool not in self.pools:
                 raise ValueError(f"endpoint {name} has an unknown pool")
         if self.remote is not None:
+            if self.remote.oidc and any(
+                set(user.workspaces) - self.workspaces.keys()
+                for user in self.remote.oidc.users.values()
+            ):
+                raise ValueError("an OIDC user has an unknown workspace")
             provider_envs = {config.key_env for config in self.endpoints.values() if config.key_env}
             provider_values = {os.getenv(name) for name in provider_envs} - {None, ""}
             for name, client in self.remote.clients.items():
@@ -227,7 +256,16 @@ class Settings(StrictModel):
 
     def fingerprint(self) -> str:
         # Order is immaterial because route tie-breaks are explicit.
-        policy = self.model_dump(exclude={"state_dir", "remote"})
+        policy = self.model_dump(
+            exclude={
+                "state_dir",
+                "remote",
+                "postgres_dsn_env",
+                "worker_endpoints",
+                "worker_workspaces",
+                "worker_runners",
+            }
+        )
         if policy["sandbox"] is None:
             del policy["sandbox"]
         for endpoint in policy["endpoints"].values():

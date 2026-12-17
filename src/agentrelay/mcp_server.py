@@ -1,7 +1,10 @@
+import asyncio
+import json
+import time
 from hashlib import sha256
 from typing import Annotated, Literal
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import Context, FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
@@ -110,11 +113,13 @@ def create_server(relay: Relay, *, remote: bool = False) -> FastMCP:
         return client
 
     def resource_workspace(table: Literal["jobs", "batches"], resource_id: str) -> str | None:
-        if not remote:
+        client = current_client() if remote else None
+        if client is None:
             return None
         with relay.store.connect() as conn:
             row = conn.execute(
-                f"SELECT workspace FROM {table} WHERE id = ?", (resource_id,)
+                f"SELECT workspace FROM {table} WHERE id = ? AND owner IS NOT DISTINCT FROM ?",
+                (resource_id, client.owner),
             ).fetchone()
         return row[0] if row is not None else None
 
@@ -128,7 +133,8 @@ def create_server(relay: Relay, *, remote: bool = False) -> FastMCP:
     def scoped_key(client, workspace: str, request_id: str | None) -> str | None:
         if client is None or request_id is None:
             return request_id
-        digest = sha256(f"{client.id}\0{workspace}\0{request_id}".encode()).hexdigest()
+        identity = client.owner or client.id
+        digest = sha256(f"{identity}\0{workspace}\0{request_id}".encode()).hexdigest()
         return "remote:" + digest
 
     @register("list_inference_models", READ_LOCAL)
@@ -183,7 +189,8 @@ def create_server(relay: Relay, *, remote: bool = False) -> FastMCP:
                 workspace=workspace,
                 items=items,
                 request_id=scoped_key(client, workspace, request_id),
-            )
+            ),
+            owner=client.owner if client else None,
         )
 
     @register("get_job_batch_status", READ_LOCAL)
@@ -207,7 +214,7 @@ def create_server(relay: Relay, *, remote: bool = False) -> FastMCP:
         before: ScorecardPageToken | None = None,
     ) -> ScorecardReport:
         """Compare measured latency, token usage, failures and verification by inference route."""
-        authorize("get_endpoint_scorecards", workspace=workspace, scoped=True)
+        client = authorize("get_endpoint_scorecards", workspace=workspace, scoped=True)
         return scorecards(
             relay.store,
             days=days,
@@ -216,6 +223,8 @@ def create_server(relay: Relay, *, remote: bool = False) -> FastMCP:
             workspace=workspace,
             limit=limit,
             before=before,
+            restrict_owner=client is not None,
+            owner=client.owner if client else None,
         )
 
     @register("submit_workspace_job", QUEUE_JOB)
@@ -239,7 +248,8 @@ def create_server(relay: Relay, *, remote: bool = False) -> FastMCP:
                 endpoint=endpoint,
                 model=model,
                 request_id=scoped_key(client, workspace, request_id),
-            )
+            ),
+            owner=client.owner if client else None,
         )
 
     @register("submit_text_completion", QUEUE_JOB)
@@ -286,6 +296,54 @@ def create_server(relay: Relay, *, remote: bool = False) -> FastMCP:
         )
         return await relay.wait(job_id, timeout_s)
 
+    @register("watch_job", READ_LOCAL)
+    async def watch_job(
+        job_id: JobId,
+        ctx: Context,
+        timeout_s: Annotated[float, Field(gt=0, le=20)] = 15,
+    ) -> JobDetail:
+        """Watch a job for up to 20 seconds and report changes to an MCP progress callback."""
+        client = authorize(
+            "watch_job", workspace=resource_workspace("jobs", job_id), target=job_id, scoped=True
+        )
+        deadline = time.monotonic() + timeout_s
+        previous = None
+        sequence = 0
+        while True:
+            job = await asyncio.to_thread(relay.store.job, job_id)
+            queued = job.status == "queued"
+            position = (
+                await asyncio.to_thread(
+                    relay.store.queue_position,
+                    job,
+                    scoped=client is not None,
+                    owner=client.owner if client else None,
+                )
+                if queued
+                else None
+            )
+            message = json.dumps(
+                {
+                    "status": job.status,
+                    "queue_position": position,
+                    "endpoint": job.endpoint,
+                    "model": job.model,
+                    "routing_reason": job.routing.reason if job.routing else None,
+                    "checks": {check.name: check.outcome for check in job.checks},
+                    "protected_checks": {
+                        check.name: check.comparison for check in job.protected_checks
+                    },
+                }
+            )
+            if message != previous:
+                await ctx.report_progress(sequence, message=message)
+                previous = message
+                sequence += 1
+            remaining = deadline - time.monotonic()
+            if job.status not in {"queued", "running"} or remaining <= 0:
+                return job
+            await asyncio.sleep(min(0.25, remaining))
+
     @register("list_recent_jobs", READ_LOCAL)
     def list_jobs(
         limit: Annotated[int, Field(ge=1, le=100)] = 20,
@@ -299,6 +357,7 @@ def create_server(relay: Relay, *, remote: bool = False) -> FastMCP:
             before,
             status,
             workspaces=client.workspaces if client is not None else None,
+            owner=client.owner if client else None,
         )
 
     @register("cancel_agent_job", CANCEL_JOB)
@@ -331,11 +390,20 @@ def create_server(relay: Relay, *, remote: bool = False) -> FastMCP:
         request_id: RequestId | None = None,
     ) -> JobDetail:
         """Queue a three-way merge and protected checks for proposals from the same Git commit."""
+        allowed = not remote or all(
+            resource_workspace("jobs", job_id) == workspace for job_id in job_ids
+        )
         client = authorize(
-            "submit_combined_patch_verification", workspace=workspace, scoped=True, right="submit"
+            "submit_combined_patch_verification",
+            workspace=workspace if allowed else None,
+            scoped=True,
+            right="submit",
         )
         return relay.submit_combination(
-            workspace, job_ids, scoped_key(client, workspace, request_id)
+            workspace,
+            job_ids,
+            scoped_key(client, workspace, request_id),
+            owner=client.owner if client else None,
         )
 
     @register("submit_evaluation_batch", QUEUE_JOB)

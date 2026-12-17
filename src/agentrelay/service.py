@@ -123,8 +123,8 @@ class Relay:
             *(probe_one(name, cfg) for name, cfg in sorted(configs.items()))
         )
 
-    async def submit(self, request: JobRequest) -> JobDetail:
-        existing = self.store.existing(request)
+    async def submit(self, request: JobRequest, *, owner: str | None = None) -> JobDetail:
+        existing = self.store.existing(request, owner=owner)
         if existing is not None:
             return self.store.job(existing)
         if not self.routes(request):
@@ -132,7 +132,9 @@ class Relay:
         commit = None
         if request.workspace:
             commit = await current_commit(self.settings.workspaces[request.workspace])
-        job_id = self.store.submit(request, self.fingerprint, commit, self.settings.max_queue)
+        job_id = self.store.submit(
+            request, self.fingerprint, commit, self.settings.max_queue, owner=owner
+        )
         return self.store.job(job_id)
 
     def submit_combination(
@@ -140,6 +142,8 @@ class Relay:
         workspace: str,
         source_ids: list[str],
         request_id: str | None = None,
+        *,
+        owner: str | None = None,
     ) -> JobDetail:
         request = JobRequest(
             task="Verify selected proposals as one combined patch.",
@@ -148,7 +152,7 @@ class Relay:
             source_job_ids=source_ids,
             request_id=request_id,
         )
-        existing = self.store.existing(request)
+        existing = self.store.existing(request, owner=owner)
         if existing is not None:
             return self.store.job(existing)
         config = self.settings.workspaces.get(workspace)
@@ -168,7 +172,9 @@ class Relay:
             ).fetchone()
         if base is None or base[0] is None:
             raise RelayError("source jobs must have available patches for one workspace and base")
-        job_id = self.store.submit(request, self.fingerprint, base[0], self.settings.max_queue)
+        job_id = self.store.submit(
+            request, self.fingerprint, base[0], self.settings.max_queue, owner=owner
+        )
         return self.store.job(job_id)
 
     async def wait(self, job_id: str, timeout_s: float) -> JobDetail:

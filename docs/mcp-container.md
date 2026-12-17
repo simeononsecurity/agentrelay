@@ -1,6 +1,8 @@
 # Run the AgentRelay MCP service in Docker
 
-The image runs the authenticated Streamable HTTP listener. Run a separate AgentRelay worker on the same host. The listener pins Git commits and writes jobs to the shared SQLite queue. The worker claims jobs, calls models, and runs configured sandbox checks.
+The image runs the authenticated Streamable HTTP listener. The listener pins Git commits and queues jobs. A separate worker claims jobs, calls models, and runs configured sandbox checks.
+
+The SQLite examples use a local filesystem on a Linux host shared by the listener and worker. Use [PostgreSQL](service-operations.md#run-workers-on-separate-hosts) for workers on separate hosts or when Docker Desktop and a host worker would share SQLite across the VM boundary.
 
 ## Image tags
 
@@ -66,6 +68,8 @@ Point the proxy to `http://127.0.0.1:8765/mcp`. Connect the client at the proxy'
 Replace `--network host` with `--publish 127.0.0.1:8765:8765`. Mount a dedicated TLS directory read-only at `/etc/agentrelay/tls` and make the key readable to the listener UID. Set the listener to `0.0.0.0` and set `tls_cert` and `tls_key` to the container paths. The `allowed_hosts` list must match the client's Host header. Use a certificate trusted by the MCP client and whose name matches the connection URL.
 
 Endpoint probes run inside the listener. Use a model endpoint address reachable from the container and the worker if you need both to access it. On a bridge network, a container's loopback address belongs to the container.
+
+For PostgreSQL, omit the SQLite state mount and supply the DSN in each process's environment. Mount the database CA certificate if your deployment uses a private CA.
 
 ## Verify and roll back
 

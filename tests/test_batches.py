@@ -202,11 +202,11 @@ def test_batch_rolls_back_after_an_insert_failure(relay, monkeypatch):
     insert = relay.store.insert_queued
     attempted = []
 
-    def fail_second(conn, job, fingerprint, commit):
+    def fail_second(conn, job, fingerprint, commit, *, owner=None):
         attempted.append(job)
         if len(attempted) == 2:
             raise RelayError("fixture insertion failure")
-        return insert(conn, job, fingerprint, commit)
+        return insert(conn, job, fingerprint, commit, owner=owner)
 
     monkeypatch.setattr(relay.store, "insert_queued", fail_second)
     with pytest.raises(RelayError, match="fixture insertion failure"):

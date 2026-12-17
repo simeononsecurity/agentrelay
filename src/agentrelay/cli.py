@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 import signal
 import sqlite3
 import sys
@@ -198,9 +199,16 @@ def dispatch(relay: Relay, args: argparse.Namespace) -> int:
 def main() -> None:
     args = parse_args()
     logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
+    store = None
     try:
         settings = load_settings(args.config)
-        relay = Relay(settings, Store(Path(settings.state_dir)))
+        dsn = None
+        if settings.postgres_dsn_env is not None:
+            dsn = os.getenv(settings.postgres_dsn_env)
+            if not dsn:
+                raise RelayError("PostgreSQL connection environment variable is missing")
+        store = Store(Path(settings.state_dir), postgres_dsn=dsn)
+        relay = Relay(settings, store)
         status = dispatch(relay, args)
     except ValidationError as error:
         # Keep submitted text, environment values and raw configuration out of diagnostics.
@@ -216,6 +224,9 @@ def main() -> None:
         status = 2
     except KeyboardInterrupt:
         status = 130
+    finally:
+        if store is not None:
+            store.close()
     raise SystemExit(status)
 
 

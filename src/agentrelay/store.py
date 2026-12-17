@@ -23,6 +23,7 @@ from .domain import (
     Status,
     Usage,
 )
+from .postgres import Postgres, PostgresConnection
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -62,6 +63,27 @@ CREATE INDEX IF NOT EXISTS job_route_started ON jobs(started_at, endpoint, model
 WHERE started_at IS NOT NULL
 """
 
+HEARTBEAT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS worker_heartbeats (
+    id TEXT PRIMARY KEY,
+    seen_at DOUBLE PRECISION NOT NULL
+)
+"""
+
+OWNER_SCHEMA = (
+    "ALTER TABLE jobs ADD COLUMN owner TEXT",
+    "ALTER TABLE batches ADD COLUMN owner TEXT",
+    "CREATE INDEX IF NOT EXISTS job_owner_recent ON jobs(owner, workspace, submitted_at, id)",
+)
+
+LEASE_SCHEMA = (
+    "ALTER TABLE jobs ADD COLUMN lease_token TEXT",
+    "ALTER TABLE jobs ADD COLUMN lease_expires DOUBLE PRECISION",
+    "CREATE INDEX IF NOT EXISTS job_lease ON jobs(lease_expires) WHERE status = 'running'",
+)
+SCHEMA_VERSION = 5
+LEASE_SECONDS = 30
+
 RELEASE_SCHEMA = (
     """
     CREATE TABLE IF NOT EXISTS combine_sources (
@@ -92,20 +114,29 @@ submitted_at, started_at, finished_at, cancel_requested, patch IS NOT NULL AS ha
 
 
 class Store:
-    def __init__(self, state_dir: Path):
+    def __init__(self, state_dir: Path, *, postgres_dsn: str | None = None):
+        self.postgres = Postgres(postgres_dsn) if postgres_dsn is not None else None
+        self.distributed = self.postgres is not None
+        self.directory = state_dir
+        self.path = state_dir / "jobs.sqlite3"
+        if self.postgres is not None:
+            try:
+                self.initialize_postgres()
+            except BaseException:
+                self.close()
+                raise
+            return
         state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         if state_dir.stat().st_uid != os.getuid() or state_dir.stat().st_mode & 0o077:
             raise RelayError("state_dir must be owned by this user with permissions 0700")
-        self.directory = state_dir
-        self.path = state_dir / "jobs.sqlite3"
         # SQLite's first WAL transition can fail immediately when two processes open a new DB.
         with (state_dir / "schema.lock").open("a") as lock, self.connect() as conn:
             fcntl.flock(lock, fcntl.LOCK_EX)
             conn.execute("PRAGMA journal_mode = WAL")
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version == 4:
+            if version == SCHEMA_VERSION:
                 return
-            if version not in {0, 1, 2, 3}:
+            if version not in {0, 1, 2, 3, 4}:
                 raise RelayError("job database schema is newer than this version of AgentRelay")
             from .batches import BATCH_SCHEMA
             from .controls import BUDGET_SCHEMA
@@ -127,7 +158,7 @@ class Store:
             conn.execute(ROUTE_INDEX)
             for statement in BATCH_SCHEMA:
                 conn.execute(statement)
-            if version != 0:
+            if version in {1, 2, 3}:
                 conn.execute("ALTER TABLE jobs ADD COLUMN request_digest TEXT")
                 conn.execute(
                     "ALTER TABLE jobs ADD COLUMN artifact_expired INTEGER NOT NULL DEFAULT 0"
@@ -137,13 +168,61 @@ class Store:
                 )
             if version == 3:
                 conn.execute("ALTER TABLE batches ADD COLUMN request_digest TEXT")
-            for statement in (*RELEASE_SCHEMA, *BUDGET_SCHEMA, *AUDIT_SCHEMA):
+            for statement in (*RELEASE_SCHEMA, *BUDGET_SCHEMA, *AUDIT_SCHEMA, HEARTBEAT_SCHEMA):
                 conn.execute(statement)
-            conn.execute("PRAGMA user_version = 4")
+            for statement in (*OWNER_SCHEMA, *LEASE_SCHEMA):
+                conn.execute(statement)
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.commit()
 
+    def initialize_postgres(self) -> None:
+        from .batches import BATCH_SCHEMA
+        from .controls import BUDGET_SCHEMA
+        from .remote import AUDIT_SCHEMA
+
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS agentrelay_schema_version "
+                "(singleton INTEGER PRIMARY KEY CHECK (singleton = 1), version INTEGER NOT NULL)"
+            )
+            previous = conn.execute(
+                "SELECT version FROM agentrelay_schema_version WHERE singleton = 1"
+            ).fetchone()
+            if previous is not None:
+                if previous[0] != SCHEMA_VERSION:
+                    raise RelayError("unsupported AgentRelay PostgreSQL schema version")
+                return
+            statements = (
+                *SCHEMA.split(";"),
+                ROUTE_INDEX,
+                *BATCH_SCHEMA,
+                *RELEASE_SCHEMA,
+                *BUDGET_SCHEMA,
+                *AUDIT_SCHEMA,
+                HEARTBEAT_SCHEMA,
+                *OWNER_SCHEMA,
+                *LEASE_SCHEMA,
+            )
+            for statement in statements:
+                if statement.strip():
+                    conn.execute(statement)
+            conn.execute(
+                "INSERT INTO agentrelay_schema_version(singleton, version) VALUES (1, ?)",
+                (SCHEMA_VERSION,),
+            )
+            conn.commit()
+
+    def close(self) -> None:
+        if self.postgres is not None:
+            self.postgres.close()
+
     @contextmanager
-    def connect(self) -> Iterator[sqlite3.Connection]:
+    def connect(self) -> Iterator[sqlite3.Connection | PostgresConnection]:
+        if self.postgres is not None:
+            with self.postgres.connect() as conn:
+                yield conn
+            return
         conn = sqlite3.connect(self.path, timeout=2, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
@@ -154,6 +233,9 @@ class Store:
 
     @contextmanager
     def worker_lock(self) -> Iterator[None]:
+        if self.distributed:
+            yield
+            return
         with (self.directory / "worker.lock").open("a") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -161,15 +243,81 @@ class Store:
                 raise RelayError("a worker already owns this state_dir") from None
             yield
 
-    def _existing(self, conn: sqlite3.Connection, request: JobRequest) -> str | None:
+    @staticmethod
+    def database_now(conn) -> float:
+        if isinstance(conn, PostgresConnection):
+            return float(conn.execute("SELECT EXTRACT(EPOCH FROM clock_timestamp())").fetchone()[0])
+        return time.time()
+
+    def heartbeat(self, worker_id: str) -> set[str]:
+        with self.connect() as conn:
+            now = self.database_now(conn)
+            conn.execute(
+                "INSERT INTO worker_heartbeats(id, seen_at) VALUES (?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET seen_at = excluded.seen_at",
+                (worker_id, now),
+            )
+            conn.execute("DELETE FROM worker_heartbeats WHERE seen_at < ?", (now - 3600,))
+            if not self.distributed:
+                return set()
+            return {
+                row[0]
+                for row in conn.execute(
+                    "UPDATE jobs SET lease_expires = ? WHERE lease_token = ? "
+                    "AND status = 'running' "
+                    "AND lease_expires > EXTRACT(EPOCH FROM clock_timestamp()) "
+                    "RETURNING id",
+                    (now + LEASE_SECONDS, worker_id),
+                )
+            }
+
+    def forget_worker(self, worker_id: str) -> None:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM worker_heartbeats WHERE id = ?", (worker_id,))
+
+    def readiness(self, worker_timeout_s: float, queue_age_s: float) -> dict[str, bool]:
+        with self.connect() as conn:
+            now = self.database_now(conn)
+            heartbeat = conn.execute("SELECT MAX(seen_at) FROM worker_heartbeats").fetchone()[0]
+            queued = conn.execute(
+                "SELECT MIN(submitted_at) FROM jobs WHERE status = 'queued'"
+            ).fetchone()[0]
+        return {
+            "database": True,
+            "worker": heartbeat is not None and now - heartbeat <= worker_timeout_s,
+            "queue": queued is None or now - queued <= queue_age_s,
+        }
+
+    def queue_position(self, job: JobDetail, *, scoped: bool, owner: str | None) -> int:
+        owner_filter = "AND owner IS NOT DISTINCT FROM ?" if scoped else ""
+        owner_args = (owner,) if scoped else ()
+        with self.connect() as conn:
+            return (
+                1
+                + conn.execute(
+                    "SELECT COUNT(*) FROM jobs WHERE status = 'queued' "
+                    f"AND workspace IS NOT DISTINCT FROM ? {owner_filter} "
+                    "AND (submitted_at, id) < (?, ?)",
+                    (job.workspace, *owner_args, job.submitted_at, job.id),
+                ).fetchone()[0]
+            )
+
+    def _existing(
+        self,
+        conn: sqlite3.Connection,
+        request: JobRequest,
+        owner: str | None,
+    ) -> str | None:
         if request.request_id is None:
             return None
         row = conn.execute(
-            "SELECT id, request, request_digest FROM jobs WHERE request_id = ?",
+            "SELECT id, request, request_digest, owner FROM jobs WHERE request_id = ?",
             (request.request_id,),
         ).fetchone()
         if row is None:
             return None
+        if row["owner"] != owner:
+            raise RelayError("request_id already belongs to a different job")
         digest = row["request_digest"]
         matches = (
             payload_digest(request.model_dump_json()) == digest
@@ -180,14 +328,22 @@ class Store:
             raise RelayError("request_id already belongs to a different job")
         return row["id"]
 
-    def existing(self, request: JobRequest) -> str | None:
+    def existing(self, request: JobRequest, *, owner: str | None = None) -> str | None:
         with self.connect() as conn:
-            return self._existing(conn, request)
+            return self._existing(conn, request, owner)
 
-    def submit(self, request: JobRequest, fingerprint: str, commit: str | None, limit: int) -> str:
+    def submit(
+        self,
+        request: JobRequest,
+        fingerprint: str,
+        commit: str | None,
+        limit: int,
+        *,
+        owner: str | None = None,
+    ) -> str:
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            existing = self._existing(conn, request)
+            existing = self._existing(conn, request, owner)
             if existing is not None:
                 return existing
             if (
@@ -209,7 +365,7 @@ class Store:
                         raise RelayError(
                             "source jobs must have available patches for one workspace and base"
                         )
-            job_id = self.insert_queued(conn, request, fingerprint, commit)
+            job_id = self.insert_queued(conn, request, fingerprint, commit, owner=owner)
             conn.executemany(
                 "INSERT INTO combine_sources(job_id, source_id) VALUES (?, ?)",
                 [(job_id, source) for source in request.source_job_ids],
@@ -223,11 +379,14 @@ class Store:
         request: JobRequest,
         fingerprint: str,
         commit: str | None,
+        *,
+        owner: str | None = None,
     ) -> str:
         job_id = uuid4().hex
         conn.execute(
             "INSERT INTO jobs(id, request_id, request, mode, workspace, status, "
-            "fingerprint, commit_sha, submitted_at) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?)",
+            "fingerprint, commit_sha, submitted_at, owner) "
+            "VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)",
             (
                 job_id,
                 request.request_id,
@@ -236,7 +395,8 @@ class Store:
                 request.workspace,
                 fingerprint,
                 commit,
-                time.time(),
+                Store.database_now(conn),
+                owner,
             ),
         )
         return job_id
@@ -276,15 +436,17 @@ class Store:
         status: Status | None,
         *,
         workspaces: frozenset[str] | None = None,
+        owner: str | None = None,
     ) -> JobsPage:
         with self.connect() as conn:
             cursor = None
             if before is not None:
                 cursor = conn.execute(
-                    "SELECT submitted_at, id, workspace FROM jobs WHERE id = ?", (before,)
+                    "SELECT submitted_at, id, workspace, owner FROM jobs WHERE id = ?", (before,)
                 ).fetchone()
                 if cursor is None or (
-                    workspaces is not None and cursor["workspace"] not in workspaces
+                    workspaces is not None
+                    and (cursor["workspace"] not in workspaces or cursor["owner"] != owner)
                 ):
                     raise RelayError("unknown pagination cursor")
             if workspaces is not None and not workspaces:
@@ -293,6 +455,8 @@ class Store:
             if workspaces is not None:
                 predicates.append("workspace IN (" + ", ".join("?" for _ in workspaces) + ")")
                 params.extend(sorted(workspaces))
+                predicates.append("owner IS NOT DISTINCT FROM ?")
+                params.append(owner)
             if cursor is not None:
                 predicates.append("(submitted_at, id) < (?, ?)")
                 params.extend((cursor["submitted_at"], cursor["id"]))
@@ -335,25 +499,68 @@ class Store:
                 "ORDER BY submitted_at, id"
             ).fetchall()
 
+    def running_load(self) -> list[tuple[str | None, str | None]]:
+        with self.connect() as conn:
+            return [
+                (row[0], row[1])
+                for row in conn.execute(
+                    "SELECT endpoint, workspace FROM jobs WHERE status = 'running'"
+                )
+            ]
+
     def claim(
         self,
         job_id: str,
         endpoint: str,
         model: str,
         routing: RouteDecision | None = None,
+        *,
+        worker_id: str | None = None,
+        endpoint_limit: int | None = None,
+        pool_endpoints: tuple[str, ...] = (),
+        pool_limit: int | None = None,
+        workspace: str | None = None,
+        workspace_limit: int | None = None,
     ) -> bool:
         with self.connect() as conn:
+            if self.distributed:
+                if worker_id is None:
+                    raise RelayError("a distributed claim requires a worker identity")
+                conn.execute("BEGIN IMMEDIATE")
+                limits = [
+                    ("endpoint = ?", (endpoint,), endpoint_limit),
+                    ("workspace = ?", (workspace,), workspace_limit),
+                ]
+                if pool_endpoints:
+                    placeholders = ", ".join("?" for _ in pool_endpoints)
+                    limits.append((f"endpoint IN ({placeholders})", pool_endpoints, pool_limit))
+                for predicate, args, limit in limits:
+                    if (
+                        limit is not None
+                        and conn.execute(
+                            f"SELECT COUNT(*) FROM jobs WHERE status = 'running' AND {predicate}",
+                            args,
+                        ).fetchone()[0]
+                        >= limit
+                    ):
+                        return False
+            now = self.database_now(conn)
             change = conn.execute(
                 "UPDATE jobs SET status = 'running', endpoint = ?, model = ?, started_at = ?, "
-                "routing = ? WHERE id = ? AND status = 'queued'",
+                "routing = ?, lease_token = ?, lease_expires = ? "
+                "WHERE id = ? AND status = 'queued'",
                 (
                     endpoint,
                     model,
-                    time.time(),
+                    now,
                     routing.model_dump_json() if routing else None,
+                    worker_id if self.distributed else None,
+                    now + LEASE_SECONDS if self.distributed else None,
                     job_id,
                 ),
             )
+            if self.distributed:
+                conn.commit()
             return change.rowcount == 1
 
     def cancel(self, job_id: str) -> JobDetail:
@@ -376,16 +583,23 @@ class Store:
                 )
             }
 
-    def recover_running(self) -> None:
+    def recover_running(self, worker_id: str | None = None) -> None:
         with self.connect() as conn:
+            now = self.database_now(conn)
+            condition, args = "", ()
+            if self.distributed:
+                if worker_id is None:
+                    condition, args = " AND lease_expires <= ?", (now,)
+                else:
+                    condition, args = " AND lease_token = ?", (worker_id,)
             conn.execute(
-                "UPDATE jobs SET status = CASE WHEN cancel_requested THEN 'cancelled' "
+                "UPDATE jobs SET status = CASE WHEN cancel_requested <> 0 THEN 'cancelled' "
                 "ELSE 'interrupted' END, finished_at = ?, "
-                "error = CASE WHEN cancel_requested THEN NULL "
+                "error = CASE WHEN cancel_requested <> 0 THEN NULL "
                 "ELSE 'worker stopped before finishing' END, "
-                "failure_kind = CASE WHEN cancel_requested THEN NULL ELSE 'worker' END "
-                "WHERE status = 'running'",
-                (time.time(),),
+                "failure_kind = CASE WHEN cancel_requested <> 0 THEN NULL ELSE 'worker' END, "
+                "lease_token = NULL, lease_expires = NULL WHERE status = 'running'" + condition,
+                (now, *args),
             )
 
     def reject(self, job_id: str, message: str) -> None:
@@ -411,24 +625,34 @@ class Store:
         protected_checks: list[ProtectedCheckResult] | None = None,
         failure_kind: FailureKind | None = None,
         merge_conflicts: list[str] | None = None,
+        worker_id: str | None = None,
     ) -> None:
         with self.connect() as conn:
+            now = self.database_now(conn)
+            condition = (
+                " AND lease_token = ? AND lease_expires > EXTRACT(EPOCH FROM clock_timestamp())"
+                if self.distributed
+                else ""
+            )
+            lease = (worker_id,) if self.distributed else ()
             conn.execute(
                 """
                 UPDATE jobs SET finished_at = ?, usage = ?,
-                    status = CASE WHEN cancel_requested THEN 'cancelled' ELSE ? END,
-                    result = CASE WHEN cancel_requested THEN NULL ELSE ? END,
-                    error = CASE WHEN cancel_requested THEN NULL ELSE ? END,
-                    patch = CASE WHEN cancel_requested THEN NULL ELSE ? END,
-                    changed_paths = CASE WHEN cancel_requested THEN '[]' ELSE ? END,
-                    checks = CASE WHEN cancel_requested THEN '[]' ELSE ? END,
-                    protected_checks = CASE WHEN cancel_requested THEN '[]' ELSE ? END,
-                    failure_kind = CASE WHEN cancel_requested THEN NULL ELSE ? END,
-                    merge_conflicts = CASE WHEN cancel_requested THEN '[]' ELSE ? END
+                    status = CASE WHEN cancel_requested <> 0 THEN 'cancelled' ELSE ? END,
+                    result = CASE WHEN cancel_requested <> 0 THEN NULL ELSE ? END,
+                    error = CASE WHEN cancel_requested <> 0 THEN NULL ELSE ? END,
+                    patch = CASE WHEN cancel_requested <> 0 THEN NULL ELSE ? END,
+                    changed_paths = CASE WHEN cancel_requested <> 0 THEN '[]' ELSE ? END,
+                    checks = CASE WHEN cancel_requested <> 0 THEN '[]' ELSE ? END,
+                    protected_checks = CASE WHEN cancel_requested <> 0 THEN '[]' ELSE ? END,
+                    failure_kind = CASE WHEN cancel_requested <> 0 THEN NULL ELSE ? END,
+                    merge_conflicts = CASE WHEN cancel_requested <> 0 THEN '[]' ELSE ? END,
+                    lease_token = NULL, lease_expires = NULL
                 WHERE id = ? AND status = 'running'
-                """,
+                """
+                + condition,
                 (
-                    time.time(),
+                    now,
                     usage.model_dump_json(),
                     status,
                     result,
@@ -440,5 +664,6 @@ class Store:
                     failure_kind,
                     json.dumps(merge_conflicts or []),
                     job_id,
+                    *lease,
                 ),
             )

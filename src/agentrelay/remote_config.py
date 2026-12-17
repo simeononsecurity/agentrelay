@@ -3,7 +3,7 @@ from ipaddress import ip_address
 from typing import Annotated
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 Alias = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_-]{0,62}$")]
 EnvName = Annotated[str, Field(pattern=r"^[A-Z_][A-Z0-9_]{0,127}$")]
@@ -59,6 +59,50 @@ class RemoteClientConfig(BaseModel):
         return self
 
 
+class OIDCUser(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    subject: str = Field(min_length=1, max_length=255)
+    workspaces: list[Alias] = Field(min_length=1, max_length=128)
+    can_submit: bool = False
+    can_cancel: bool = False
+
+
+class OIDCConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    issuer: str = Field(min_length=1, max_length=1024)
+    jwks_url: str = Field(min_length=1, max_length=1024)
+    resource: str = Field(min_length=1, max_length=1024)
+    scope: str = Field(default="agentrelay:jobs", pattern=r"^[a-zA-Z0-9._:-]{1,128}$")
+    users: dict[Alias, OIDCUser] = Field(min_length=1, max_length=256)
+
+    @field_validator("issuer", "jwks_url", "resource")
+    @classmethod
+    def https_url(cls, value: str) -> str:
+        url = urlsplit(value)
+        if (
+            url.scheme != "https"
+            or not url.netloc
+            or url.username
+            or url.password
+            or url.query
+            or url.fragment
+            or any(not 33 <= ord(char) <= 126 for char in value)
+        ):
+            raise ValueError("OIDC URLs require HTTPS without user info, queries or fragments")
+        canonical_authority(url.netloc)
+        return value
+
+    @model_validator(mode="after")
+    def check_policy(self) -> "OIDCConfig":
+        if urlsplit(self.resource).path != "/mcp":
+            raise ValueError("OIDC resource must be the external HTTPS /mcp URL")
+        if self.issuer == self.resource:
+            raise ValueError("OIDC issuer and resource must be distinct")
+        if len({user.subject for user in self.users.values()}) != len(self.users):
+            raise ValueError("OIDC subjects must be unique")
+        return self
+
+
 class RemoteConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     host: str = "127.0.0.1"
@@ -70,7 +114,11 @@ class RemoteConfig(BaseModel):
     max_request_bytes: int = Field(default=4_194_304, ge=1024, le=4_194_304)
     body_timeout_s: int = Field(default=10, ge=1, le=60)
     concurrency: int = Field(default=16, ge=2, le=128)
-    clients: dict[Alias, RemoteClientConfig] = Field(min_length=1, max_length=64)
+    worker_timeout_s: float = Field(default=20, ge=10, le=600)
+    ready_max_queue_age_s: float = Field(default=300, ge=1, le=86400)
+    stream_progress: bool = False
+    clients: dict[Alias, RemoteClientConfig] = Field(default_factory=dict, max_length=64)
+    oidc: OIDCConfig | None = None
 
     @model_validator(mode="after")
     def check_listener(self) -> "RemoteConfig":
@@ -87,6 +135,8 @@ class RemoteConfig(BaseModel):
             canonical_origin(origin)
         if len({client.token_env for client in self.clients.values()}) != len(self.clients):
             raise ValueError("remote client token environment variables must be unique")
+        if not self.clients and self.oidc is None:
+            raise ValueError("configure a bearer client or OIDC before enabling remote MCP")
         return self
 
     def host_allowlist(self) -> frozenset[str]:

@@ -5,7 +5,9 @@ import time
 from collections import Counter
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
+from uuid import uuid4
 
 import httpx
 from pydantic import ValidationError
@@ -62,6 +64,7 @@ class Worker:
         self.store = relay.store
         self.settings = relay.settings
         self.interval = interval
+        self.id = uuid4().hex
         self.running: dict[str, Running] = {}
         self.cooldown_until: dict[str, float] = {}
 
@@ -70,6 +73,7 @@ class Worker:
     ) -> None:
         with self.store.worker_lock():
             self.store.recover_running()
+            heartbeat_at = 0.0
             async with AsyncExitStack() as stack:
                 clients = {
                     name: await stack.enter_async_context(
@@ -83,6 +87,15 @@ class Worker:
                 }
                 try:
                     while not stop.is_set():
+                        now = time.monotonic()
+                        if now >= heartbeat_at:
+                            renewed = self.store.heartbeat(self.id)
+                            if self.store.distributed:
+                                self.store.recover_running()
+                                for job_id, entry in self.running.items():
+                                    if job_id not in renewed and not entry.task.done():
+                                        entry.task.cancel()
+                            heartbeat_at = now + 5
                         self.relay.sweep_retention()
                         self.tick(clients)
                         try:
@@ -95,7 +108,10 @@ class Worker:
                         if not task.cancelling():
                             task.cancel()
                     await asyncio.gather(*tasks, return_exceptions=True)
-                    self.store.recover_running()
+                    try:
+                        self.store.recover_running(self.id)
+                    finally:
+                        self.store.forget_worker(self.id)
 
     def tick(self, clients: dict[str, httpx.AsyncClient]) -> None:
         for job_id, entry in tuple(self.running.items()):
@@ -110,26 +126,34 @@ class Worker:
         remaining = self.settings.max_active - len(self.running)
         if not remaining:
             return
-        occupied = Counter(
-            entry.endpoint for entry in self.running.values() if entry.endpoint is not None
+        load = (
+            self.store.running_load()
+            if self.store.distributed
+            else [(entry.endpoint, entry.workspace) for entry in self.running.values()]
         )
-        workspace_load = Counter(
-            entry.workspace for entry in self.running.values() if entry.workspace is not None
-        )
+        occupied = Counter(endpoint for endpoint, _ in load if endpoint is not None)
+        workspace_load = Counter(workspace for _, workspace in load if workspace is not None)
         observations: dict[tuple[str, str], dict[tuple[str, str], EvidenceSample]] = {}
         occupied_pools: Counter[str] = Counter()
         for endpoint, count in occupied.items():
-            pool = self.settings.endpoints[endpoint].pool
-            if pool:
-                occupied_pools[pool] += count
+            config = self.settings.endpoints.get(endpoint)
+            if config and config.pool:
+                occupied_pools[config.pool] += count
         for row in self.store.pending():
             job_id = row["id"]
             if row["fingerprint"] != self.relay.fingerprint:
-                self.store.reject(
-                    job_id, "configuration changed since submission; submit a new job"
-                )
+                if not self.store.distributed:
+                    self.store.reject(
+                        job_id, "configuration changed since submission; submit a new job"
+                    )
                 continue
             request = JobRequest.model_validate_json(row["request"])
+            runner = "opencode" if request.mode == "combine" else request.runner
+            if runner not in self.settings.worker_runners or (
+                self.settings.worker_workspaces is not None
+                and request.workspace not in self.settings.worker_workspaces
+            ):
+                continue
             workspace = (
                 self.settings.workspaces.get(request.workspace) if request.workspace else None
             )
@@ -137,8 +161,16 @@ class Worker:
                 if workspace_load[request.workspace] >= workspace.budget.max_concurrent:
                     continue
             commit = row["commit_sha"]
+            workspace_limit = workspace.budget.max_concurrent if workspace else None
             if request.mode == "combine":
-                if not self.store.claim(job_id, None, None):
+                if not self.store.claim(
+                    job_id,
+                    None,
+                    None,
+                    worker_id=self.id,
+                    workspace=request.workspace,
+                    workspace_limit=workspace_limit,
+                ):
                     continue
                 route = None
                 task = asyncio.create_task(self.execute(job_id, request, commit, None, None))
@@ -167,9 +199,14 @@ class Worker:
                             image_id=self.settings.sandbox.image,
                         )
                     measured = observations[cohort]
+                routes = self.relay.routes(request)
+                if self.settings.worker_endpoints is not None:
+                    routes = [r for r in routes if r.endpoint in self.settings.worker_endpoints]
+                    if not routes:
+                        continue
                 route, decision, has_credential = select_route(
                     request,
-                    self.relay.routes(request),
+                    routes,
                     occupied,
                     occupied_pools,
                     self.settings.pools,
@@ -179,12 +216,34 @@ class Worker:
                     min_samples=policy.min_samples if policy else 3,
                 )
                 if not has_credential:
-                    self.store.reject(
-                        job_id, "no eligible route has a worker credential; check config"
-                    )
+                    if not self.store.distributed:
+                        self.store.reject(
+                            job_id, "no eligible route has a worker credential; check config"
+                        )
                     continue
-                if route is None or not self.store.claim(
-                    job_id, route.endpoint, route.model, decision
+                if route is None:
+                    continue
+                pool = route.config.pool
+                members = (
+                    tuple(
+                        name
+                        for name, config in self.settings.endpoints.items()
+                        if config.pool == pool
+                    )
+                    if pool
+                    else ()
+                )
+                if not self.store.claim(
+                    job_id,
+                    route.endpoint,
+                    route.model,
+                    decision,
+                    worker_id=self.id,
+                    endpoint_limit=route.config.capacity,
+                    pool_endpoints=members,
+                    pool_limit=self.settings.pools[pool].capacity if pool else None,
+                    workspace=request.workspace,
+                    workspace_limit=workspace_limit,
                 ):
                     continue
                 task = asyncio.create_task(
@@ -211,6 +270,7 @@ class Worker:
         client: httpx.AsyncClient | None,
     ) -> None:
         usage = Usage()
+        finish = partial(self.store.finish, worker_id=self.id)
         conflicts: list[str] = []
         try:
             async with asyncio.timeout(self.settings.max_runtime_s):
@@ -279,7 +339,7 @@ class Worker:
                         patch = await snapshot.patch() if snapshot else None
                 paths = sorted(snapshot.changes) if snapshot else []
         except asyncio.CancelledError:
-            self.store.finish(
+            finish(
                 job_id,
                 "interrupted",
                 usage,
@@ -288,7 +348,7 @@ class Worker:
             )
             raise
         except TimeoutError:
-            self.store.finish(
+            finish(
                 job_id,
                 "failed",
                 usage,
@@ -296,13 +356,13 @@ class Worker:
                 failure_kind="timeout",
             )
         except BudgetExceeded as error:
-            self.store.finish(job_id, "failed", usage, error=str(error), failure_kind="budget")
+            finish(job_id, "failed", usage, error=str(error), failure_kind="budget")
         except ProviderError as error:
             if error.cooldown and route is not None:
                 self.cooldown_until[route.endpoint] = time.monotonic() + self.settings.cooldown_s
-            self.store.finish(job_id, "failed", usage, error=str(error), failure_kind="provider")
+            finish(job_id, "failed", usage, error=str(error), failure_kind="provider")
         except RelayError as error:
-            self.store.finish(
+            finish(
                 job_id,
                 "failed",
                 usage,
@@ -311,7 +371,7 @@ class Worker:
             )
         except Exception as error:
             LOG.error("job %s internal failure (%s)", job_id, type(error).__name__)
-            self.store.finish(
+            finish(
                 job_id,
                 "failed",
                 usage,
@@ -320,7 +380,7 @@ class Worker:
             )
         else:
             if conflicts:
-                self.store.finish(
+                finish(
                     job_id,
                     "failed",
                     usage,
@@ -338,7 +398,7 @@ class Worker:
             error = (
                 "verification did not pass: " + ", ".join(failed_checks) if failed_checks else None
             )
-            self.store.finish(
+            finish(
                 job_id,
                 "failed" if failed_checks else "succeeded",
                 usage,

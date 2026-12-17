@@ -135,6 +135,7 @@ Use a stable `request_id` for safe submission retries. See the [complete tool li
 | Guide | Covers |
 | --- | --- |
 | [Docker service](docs/mcp-container.md) | Run the authenticated HTTP listener and choose a GHCR tag. |
+| [Service operations](docs/service-operations.md) | Configure health probes, live progress, OIDC, and distributed workers. |
 | [OpenCode setup](docs/opencode.md) | Build the sandbox image and run repository or protected checks. |
 | [Batches and scorecards](docs/batches-and-scorecards.md) | Compare routes, review overlaps, and read benchmark results. |
 | [Release guide](docs/release-0.2.md) | Combine patches, configure budgets and retention, or enable remote MCP. |

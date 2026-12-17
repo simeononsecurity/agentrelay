@@ -1,0 +1,173 @@
+import asyncio
+import os
+from concurrent.futures import ThreadPoolExecutor
+from uuid import uuid4
+
+import httpx
+import pytest
+from test_integration import completion, run_git
+
+from agentrelay.batches import BatchRequest, BatchService
+from agentrelay.config import Settings
+from agentrelay.controls import budget_status
+from agentrelay.domain import JobRequest, Usage
+from agentrelay.remote import RemotePrincipal, audit, audit_history
+from agentrelay.scorecards import scorecards
+from agentrelay.service import Relay
+from agentrelay.store import Store
+from agentrelay.worker import Worker
+
+
+@pytest.fixture
+def postgres(tmp_path):
+    base = os.getenv("AGENTRELAY_TEST_POSTGRES_DSN")
+    if not base:
+        pytest.skip("requires a PostgreSQL test database")
+    import psycopg
+    from psycopg import sql
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+    schema = f"agentrelay_test_{uuid4().hex}"
+    config = conninfo_to_dict(base)
+    options = f"{config.get('options', '')} -c search_path={schema}"
+    isolated = make_conninfo(base, options=options)
+    with psycopg.connect(base, autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+        first = second = None
+        try:
+            first = Store(tmp_path / "first", postgres_dsn=isolated)
+            second = Store(tmp_path / "second", postgres_dsn=isolated)
+            yield first, second
+        finally:
+            if second:
+                second.close()
+            if first:
+                first.close()
+            admin.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
+
+
+def test_postgres_claim_is_atomic_and_expired_worker_is_fenced(postgres):
+    first, second = postgres
+    request = JobRequest(mode="complete", task="Test the lease.")
+    job = first.submit(request, "same", None, 10)
+    with ThreadPoolExecutor(2) as workers:
+        one = workers.submit(first.claim, job, "fixture", "fixture", worker_id="one")
+        two = workers.submit(second.claim, job, "fixture", "fixture", worker_id="two")
+    assert sorted((one.result(), two.result())) == [False, True]
+    winner, other = ("one", "two") if one.result() else ("two", "one")
+    second.finish(job, "succeeded", Usage(), worker_id=other, result="foreign result")
+    assert first.job(job).status == "running"
+    assert first.heartbeat(winner) == {job}
+    with first.connect() as conn:
+        conn.execute("UPDATE jobs SET lease_expires = 0 WHERE id = ?", (job,))
+    assert not first.heartbeat(winner)
+    first.finish(job, "succeeded", Usage(), worker_id=winner, result="stale result")
+    second.recover_running()
+    result = first.job(job)
+    assert result.status == "interrupted" and result.result is None
+    assert not first.claim(job, "fixture", "fixture", worker_id=other)
+
+
+def test_workers_match_capabilities_and_share_capacity(postgres, tmp_path):
+    first, second = postgres
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    run_git(repo, "init", "-q")
+    (repo / "data.txt").write_text("fixture")
+    run_git(repo, "add", "data.txt")
+    run_git(
+        repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "test"
+    )
+    settings = Settings(
+        endpoints={
+            name: {
+                "base_url": f"https://{name}.example.test/v1",
+                "models": {"fixture": {}},
+                "pool": "shared",
+            }
+            for name in ("left", "right")
+        },
+        pools={"shared": {"capacity": 1}},
+        workspaces={
+            "demo": {
+                "path": str(repo),
+                "endpoints": ["left", "right"],
+                "include": ["data.txt"],
+                "budget": {"daily_tokens": 100000},
+            }
+        },
+    )
+    relay = Relay(settings, first)
+    batches = BatchService(relay)
+
+    async def verify():
+        left_started, right_started, let_left_finish = (
+            asyncio.Event(),
+            asyncio.Event(),
+            asyncio.Event(),
+        )
+        stop = asyncio.Event()
+
+        async def left(request):
+            assert request.url.host == "left.example.test"
+            left_started.set()
+            await let_left_finish.wait()
+            return completion("left verified")
+
+        async def right(request):
+            assert request.url.host == "right.example.test"
+            right_started.set()
+            return completion("right verified")
+
+        # Submit the right job first. The left worker must skip this unsupported job.
+        batch = await batches.submit(
+            BatchRequest(
+                workspace="demo",
+                items=[
+                    {"task": name, "endpoint": name, "mode": "inspect"}
+                    for name in ("right", "left")
+                ],
+            ),
+            owner="alice",
+        )
+        right_id, left_id = (job.id for job in batch.jobs)
+        tasks = [
+            asyncio.create_task(
+                Worker(
+                    Relay(settings.model_copy(update={"worker_endpoints": ["left"]}), first),
+                ).run(stop, httpx.MockTransport(left))
+            )
+        ]
+        try:
+            await asyncio.wait_for(left_started.wait(), 4)
+            tasks.append(
+                asyncio.create_task(
+                    Worker(
+                        Relay(settings.model_copy(update={"worker_endpoints": ["right"]}), second),
+                    ).run(stop, httpx.MockTransport(right))
+                )
+            )
+            await asyncio.sleep(0.35)
+            assert not right_started.is_set()
+            assert second.job(right_id).status == "queued"
+            assert second.readiness(20, 300) == {"database": True, "worker": True, "queue": True}
+            let_left_finish.set()
+            assert (await relay.wait(left_id, 5)).result == "left verified"
+            assert (await relay.wait(right_id, 5)).result == "right verified"
+        finally:
+            stop.set()
+            let_left_finish.set()
+            await asyncio.gather(*tasks)
+
+        assert batches.status(batch.id).state == "completed"
+        assert not first.jobs(10, None, None, workspaces=frozenset({"demo"})).jobs
+        assert (
+            len(first.jobs(10, None, None, workspaces=frozenset({"demo"}), owner="alice").jobs) == 2
+        )
+        actual = scorecards(first, workspace="demo", restrict_owner=True, owner="alice")
+        assert {route.endpoint for route in actual.routes} == {"left", "right"}
+        assert budget_status(first, "demo", settings.workspaces["demo"].budget).accounted_tokens > 0
+        audit(first, RemotePrincipal("fixture", frozenset({"demo"}), False, False), "verified")
+        assert audit_history(second).entries[0].action == "verified"
+
+    asyncio.run(asyncio.wait_for(verify(), 18))

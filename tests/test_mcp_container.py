@@ -143,6 +143,7 @@ can_submit = true
         return completion(None, [call("read-marker", "read_file", path="marker.txt")])
 
     async def verify(url):
+        base = url.removesuffix("/mcp")
         tls = ssl.create_default_context(cafile=str(cert))
         async with httpx.AsyncClient(
             verify=tls, trust_env=False, headers={"Host": AUTHORITY}, timeout=15
@@ -158,6 +159,8 @@ can_submit = true
                 assert anonymous.status_code == 401
                 assert anonymous.headers["WWW-Authenticate"].startswith("Bearer ")
                 break
+            assert (await client.get(base + "/livez")).status_code == 200
+            assert (await client.get(base + "/readyz")).status_code == 503
             bearer = {"Authorization": f"Bearer {token}"}
             wrong_host = await client.post(url, json={}, headers={**bearer, "Host": "invalid.test"})
             assert wrong_host.status_code == 421
@@ -191,6 +194,7 @@ can_submit = true
                         assert result["status"] == "succeeded", result["error"]
                         assert result["result"] == MARKER
                         assert result["usage"]["requests"] == 2
+                        assert (await client.get(base + "/readyz")).status_code == 200
                     finally:
                         stop.set()
                         await worker

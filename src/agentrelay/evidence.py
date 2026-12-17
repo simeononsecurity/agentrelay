@@ -72,14 +72,16 @@ def samples(
                   AND NOT EXISTS (
                       SELECT 1 FROM json_each(jobs.protected_checks)
                       WHERE json_extract(value, '$.comparison') = 'inconclusive'
-                         OR (? IS NOT NULL AND json_extract(value, '$.image_id') IS NOT ?)
+                         OR (CAST(? AS TEXT) IS NOT NULL
+                             AND json_extract(value, '$.image_id') IS DISTINCT FROM ?)
                   )
             ), paired_rounds AS (
                 SELECT batch_id FROM comparable GROUP BY batch_id HAVING COUNT(*) = (
                     SELECT COUNT(*) FROM batch_jobs WHERE batch_jobs.batch_id = comparable.batch_id
                 )
             )
-            SELECT endpoint, model, COUNT(*) AS samples, SUM(status = 'succeeded') AS passed
+            SELECT endpoint, model, COUNT(*) AS samples,
+                   COUNT(*) FILTER (WHERE status = 'succeeded') AS passed
             FROM comparable WHERE batch_id IN (SELECT batch_id FROM paired_rounds)
             GROUP BY endpoint, model
             """,

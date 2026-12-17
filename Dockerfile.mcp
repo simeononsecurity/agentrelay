@@ -10,11 +10,11 @@ ENV UV_PROJECT_ENVIRONMENT=/opt/agentrelay \
 WORKDIR /build
 COPY pyproject.toml uv.lock ./
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --locked --no-dev --no-editable --no-install-project
+    uv sync --locked --no-dev --no-editable --extra postgres --no-install-project
 COPY README.md ./
 COPY src/agentrelay ./src/agentrelay
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --locked --no-dev --no-editable
+    uv sync --locked --no-dev --no-editable --extra postgres
 
 FROM python AS runtime
 RUN apt-get update \

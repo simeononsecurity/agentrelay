@@ -88,8 +88,8 @@ class PageCursor(StrictModel):
 ROUTE_DATA = """
 WITH samples AS (
     SELECT endpoint, model, status, failure_kind, started_at, submitted_at, finished_at,
-           json_extract(usage, '$.input_tokens') AS input_tokens,
-           json_extract(usage, '$.output_tokens') AS output_tokens,
+           CAST(json_extract(usage, '$.input_tokens') AS BIGINT) AS input_tokens,
+           CAST(json_extract(usage, '$.output_tokens') AS BIGINT) AS output_tokens,
            CASE WHEN json_array_length(checks) = 0 THEN NULL
                 WHEN EXISTS (
                     SELECT 1 FROM json_each(checks)
@@ -128,8 +128,10 @@ SELECT endpoint, model,
        count(*) FILTER (WHERE status = 'cancelled') AS cancelled_jobs,
        count(*) FILTER (WHERE status = 'interrupted') AS interrupted_jobs,
        count(*) FILTER (WHERE status = 'failed' AND failure_kind = 'provider') AS provider_failures,
-       avg(max(0, started_at - submitted_at)) AS average_queue_s,
-       avg(max(0, finished_at - started_at)) AS average_run_s,
+       avg(CASE WHEN started_at < submitted_at THEN 0 ELSE started_at - submitted_at END)
+           AS average_queue_s,
+       avg(CASE WHEN finished_at < started_at THEN 0 ELSE finished_at - started_at END)
+           AS average_run_s,
        count(finished_at) AS run_time_samples,
        sum(input_tokens) AS input_tokens,
        count(input_tokens) AS input_token_samples,
@@ -141,7 +143,7 @@ SELECT endpoint, model,
        count(protected_outcome) AS protected_checked,
        count(*) FILTER (WHERE protected_outcome = 'passed') AS protected_passed,
        count(*) FILTER (WHERE protected_outcome = 'failed') AS protected_failed,
-       sum(has_regression) AS regression_jobs
+       count(*) FILTER (WHERE has_regression) AS regression_jobs
 FROM samples
 GROUP BY endpoint, model
 ORDER BY endpoint, model
@@ -170,6 +172,8 @@ def scorecards(
     workspace: Name | None = None,
     limit: ScorecardLimit = 50,
     before: ScorecardPageToken | None = None,
+    restrict_owner: bool = False,
+    owner: str | None = None,
 ) -> ScorecardReport:
     if type(limit) is not int or not 1 <= limit <= 100:
         raise RelayError("scorecard limit must be between 1 and 100")
@@ -178,7 +182,7 @@ def scorecards(
     end = cursor.window_end if cursor is not None else time.time()
     start = end - days * 86_400
     predicates = ["started_at BETWEEN ? AND ?", "endpoint IS NOT NULL", "model IS NOT NULL"]
-    params: list[str | float] = [start, end]
+    params: list[str | float | None] = [start, end]
     for name in ("endpoint", "model", "workspace"):
         if (value := getattr(scope, name)) is not None:
             predicates.append(f"{name} = ?")
@@ -186,6 +190,9 @@ def scorecards(
     if cursor is not None:
         predicates.append("(endpoint, model) > (?, ?)")
         params.extend((cursor.endpoint, cursor.model))
+    if restrict_owner:
+        predicates.append("owner IS NOT DISTINCT FROM ?")
+        params.append(owner)
     sql = ROUTE_DATA.format(predicates=" AND ".join(predicates))
     with store.connect() as conn:
         rows = conn.execute(sql, (*params, limit + 1)).fetchall()
