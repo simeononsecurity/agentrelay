@@ -1,22 +1,59 @@
 # AgentRelay
 
-AgentRelay lets an MCP client delegate coding tasks and text completions to several model APIs at once. A separate worker runs jobs, applies routing and concurrency limits, and records results in SQLite. Coding jobs inspect an approved Git commit or return a patch for review.
+Delegate coding jobs to multiple AI endpoints through MCP. Run jobs in parallel, review Git patches, and rerun protected checks before applying a combined change.
 
-See [AgentRelay 0.2.0](docs/release-0.2.md) for combined patch verification, benchmark routing, workspace limits, retention, authenticated Streamable HTTP, and descriptive MCP tool names.
+[Quick start](#quick-start) · [Demos](#demos) · [MCP tools](#mcp-tools) · [Release guide](docs/release-0.2.md)
 
-## Start
+## Demos
 
-Requires Git, Python 3.12–3.15, and macOS or Linux. The following commands use uv.
+The demos show real AgentRelay MCP and Docker runs using a synthetic shipping repository and simulated inference. The screens show selected results from the runs.
 
-```sh
-uv sync --locked
-cp agentrelay.example.toml agentrelay.toml
-# Edit the API roots, exact model IDs and approved workspace paths.
-uv run agentrelay --config agentrelay.toml check
-uv run agentrelay --config agentrelay.toml worker
-```
+### Run two proposals in parallel
 
-Keep the worker running while clients submit jobs. To register the stdio MCP server, put the following entry in your client's MCP configuration. Adjust the configuration format for your client, and use absolute paths.
+Two OpenCode jobs start on different inference routes from one Git commit. Each job returns a patch, and the batch flags their shared file for review.
+
+![AgentRelay submits two proposals, shows both inference routes active, and flags src/shipping.py for review.](docs/demo/parallel-proposals.gif)
+
+### Combine patches and verify
+
+AgentRelay merges edits to separate lines, runs the same protected check on the base and candidate in offline Docker containers, and returns a combined patch.
+
+![AgentRelay combines two proposals. The base fails the protected check, the candidate passes, and Git confirms the patch applies.](docs/demo/combined-verification.gif)
+
+## What you get
+
+| Capability | What AgentRelay does |
+| --- | --- |
+| Multiple inference endpoints | Routes jobs across OpenAI-compatible and Anthropic-compatible APIs. Set capacity per endpoint or shared pool. |
+| Parallel jobs and batches | Queues independent jobs against one commit and flags overlapping paths for review. |
+| Sandboxed OpenCode | Runs on a disposable snapshot and returns a Git patch. A separate offline container runs verification. |
+| Protected checks | Compares the base and candidate using checks supplied by a trusted image. |
+| Model scorecards | Reports queue time, run time, provider-reported tokens, failures, and check pass rates. Optional benchmark routing uses matched rounds. |
+| Workspace controls | Scopes paths and endpoints, limits concurrent jobs and daily budgets, and expires configured payloads. |
+| MCP transports | Serves local stdio or opt-in Streamable HTTP with per-client workspace permissions and audit history. |
+
+## Quick start
+
+Requires Git, Python 3.12–3.15, and uv on macOS or Linux. OpenCode and protected checks also require Docker.
+
+1. Install the project and create a local configuration.
+
+   ```sh
+   uv sync --locked
+   cp agentrelay.example.toml agentrelay.toml
+   ```
+
+2. Set the API root, exact model ID, and permitted Git workspace in `agentrelay.toml`. Probe a configured endpoint and start the worker.
+
+   ```sh
+   uv run agentrelay --config agentrelay.toml check --endpoint local
+   uv run agentrelay --config agentrelay.toml worker
+   ```
+
+3. Connect an MCP client using the same configuration. The client starts the stdio process while the worker runs in a separate terminal.
+
+<details>
+<summary>MCP client configuration (JSON)</summary>
 
 ```json
 {
@@ -29,7 +66,10 @@ Keep the worker running while clients submit jobs. To register the stdio MCP ser
 }
 ```
 
-Codex uses TOML for the same entry.
+</details>
+
+<details>
+<summary>Codex configuration (TOML)</summary>
 
 ```toml
 [mcp_servers.agentrelay]
@@ -37,59 +77,69 @@ command = "/absolute/path/to/agentrelay/.venv/bin/agentrelay"
 args = ["--config", "/absolute/path/to/agentrelay/agentrelay.toml", "mcp"]
 ```
 
-Configure the worker and MCP clients with the same file. Restart both after updating settings. Queued work created under a different configuration fails explicitly. Submit a new job after checking the revised settings.
+</details>
 
-## Route jobs
+<details>
+<summary>CLI examples for submitting and reviewing a proposal</summary>
 
-Each endpoint describes a protocol, API root, exact model IDs, and a slot count. `openai` sends Chat Completions function calls. `anthropic` sends Messages tool calls. The root includes the version path, such as `http://127.0.0.1:8080/v1`. For OpenAI-compatible servers expecting `max_completion_tokens`, set `openai_token_field` to that value.
-
-- An explicit `endpoint` pins a job. An explicit `model` matches the same exact ID across eligible endpoints.
-- With no pin, the worker favors the lowest configured priority number, then the least occupied fraction of capacity. Stable endpoint and model names break ties. A full endpoint does not block eligible work on another endpoint.
-- Set `capacity` per endpoint and `max_active` for the worker. Assign endpoints sharing a GPU or quota to a named pool for a combined limit. These limits count AgentRelay jobs, so leave space for other clients.
-- Workspace code goes only to endpoints listed under the workspace alias. Configure the workspace and its endpoint allowlist together. Use `tools = false` for models offering text completion only.
-- `check` and `probe_endpoint` use the live model catalog. Some compatible servers lack a catalog or return a subset. The configured catalog governs eligibility. `context_tokens` is operator metadata. `max_request_bytes` enforces a wire-size budget separately.
-- Short endpoint cooldowns follow timeouts, connection failures, HTTP 408/429 and server failures. Started jobs neither replay automatically nor switch provider. Cancellation closes the local request. Remote execution and billing depend on the provider.
-
-## Delegate and review
-
-Use `list_models` and `list_workspaces` to choose a route. Call `run_agent` with a task and workspace. Use `mode="inspect"` for read-only analysis or `mode="propose"` to request a patch from a writable workspace. Use `local_complete` for a task with no workspace access. Continuation uses `job_status` or `wait_job`. Send a stable `request_id` so a retried submission returns the existing job.
-
-Use `submit_batch` to queue independent jobs against one commit. `batch_status` reports shared-file and path collisions before review. `endpoint_scorecards` compares measured outcomes by model, and `job_status` records the routing decision. [MCP tools and batch guide](docs/batches-and-scorecards.md)
-
-The CLI supports the same workflow.
+Use a writable workspace alias from your configuration. Replace `<JOB_ID>` with the ID from the submission. Review and apply the patch in a clean checkout of the reported base commit.
 
 ```sh
-uv run agentrelay monitor
-uv run agentrelay submit --mode complete --endpoint local 'Explain an idempotency key.'
-uv run agentrelay submit --workspace demo --mode propose 'Add input validation and a unit test.'
+uv run agentrelay submit --workspace demo --mode propose 'Add input validation.'
 uv run agentrelay status <JOB_ID>
 uv run agentrelay patch <JOB_ID> > proposal.patch
+git apply --check -p2 proposal.patch
 ```
 
-In a clean review checkout of the reported base commit, inspect the patch, run the Git applicability check, and apply after review.
+Add `--runner opencode` for a workspace configured with the [OpenCode runner and checks](docs/opencode.md).
 
-```sh
-git apply --stat -p2 /absolute/path/to/proposal.patch
-git apply --check -p2 /absolute/path/to/proposal.patch
-git apply -p2 /absolute/path/to/proposal.patch
+</details>
+
+## How a job moves
+
+```mermaid
+flowchart LR
+    Client["MCP client or CLI"] --> Queue[("SQLite job queue")]
+    Queue --> Worker["Worker"]
+    Worker --> Routes["Configured model endpoints"]
+    Worker --> Snapshot["Scoped Git snapshot"]
+    Snapshot --> Checks["Offline checks"]
+    Checks --> Review["Patch and check evidence"]
 ```
 
-Use the optional [sandboxed OpenCode runner](docs/opencode.md) to run configured checks in Docker and attach their results to proposals. Review the patch and its check evidence. Job status reports provider usage when supplied. A successful job means the model returned a final result within its limits.
+- A workspace sets the repository, allowed paths, and inference endpoints.
+- Submission pins a Git commit. The worker schedules jobs within workspace, endpoint, and pool limits.
+- A proposal returns a patch and any configured check evidence. Review the patch in a clean checkout before applying it.
 
-## Data and scope
+## MCP tools
 
-Each coding job reads committed text at the HEAD captured on submission. Limit `include` and `exclude` to paths fit for the configured model providers. Patterns match against repository-relative paths, with `*` matching across directory separators. The built-in runner omits untracked files, symlinks, submodules, binaries, and paths outside scope. It lets models list and read files and, in proposal mode, stage text edits in memory. The optional OpenCode runner works on a disposable snapshot and runs configured verification commands in a separate container.
+| Task | Tools |
+| --- | --- |
+| Find a route | `list_allowed_workspaces`, `list_inference_models`, `check_inference_endpoint` |
+| Delegate a coding job | `submit_workspace_job`, `wait_for_job`, `get_job_patch` |
+| Manage a batch | `submit_job_batch`, `get_job_batch_status`, `submit_combined_patch_verification` |
+| Inspect routing and usage | `get_job_status`, `get_endpoint_scorecards`, `get_workspace_budget` |
+| Compare models | `submit_evaluation_batch`, `get_evaluation_results` |
 
-Job state and artifacts live in a user-owned local directory with mode `0700`. The database retains task text, results and patches. Use a local disk and treat its backups as source data. Provider keys come from environment variables. A worker sends a key only to its configured API root using the selected protocol. TLS is required outside loopback unless the operator explicitly allows HTTP. MCP supports local stdio and opt-in authenticated Streamable HTTP.
+Use a stable `request_id` for safe submission retries. See the [complete tool list, aliases, and authenticated HTTP setup](docs/release-0.2.md).
 
-See [Architecture and upstream analysis](docs/architecture.md) for the diagrams, design decisions and roadmap.
+## Data boundaries
 
-## Verify
+- Jobs read allowed text files from the pinned commit. The snapshot excludes untracked files, symlinks, submodules, binaries, and paths outside scope.
+- Configured inference endpoints receive the job prompt and code the model reads. Keep API keys in environment variables.
+- SQLite stores job state and artifacts in a private local directory. Use workspace retention to expire prompts, patches, and check output.
+
+## Guides and development
+
+| Guide | Covers |
+| --- | --- |
+| [OpenCode setup](docs/opencode.md) | Build the sandbox image and run repository or protected checks. |
+| [Batches and scorecards](docs/batches-and-scorecards.md) | Compare routes, review overlaps, and read benchmark results. |
+| [Release guide](docs/release-0.2.md) | Combine patches, configure budgets and retention, or enable remote MCP. |
+| [Architecture](docs/architecture.md) | Review components, design decisions, and the LocalAgents comparison. |
 
 ```sh
 uv run --locked ruff check .
 uv run --locked ruff format --check .
 uv run --locked pytest
 ```
-
-The tests cover the MCP wire interface, simultaneous endpoint dispatch, independent and shared capacity, authentication, both tool-call formats, patch review, and job lifecycle. They use simulated inference endpoints, so they run without provider credentials.
