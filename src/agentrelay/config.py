@@ -8,6 +8,8 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from .remote_config import RemoteConfig
+
 Name = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_-]{0,62}$")]
 ModelId = Annotated[str, Field(min_length=1, max_length=160)]
 EnvName = Annotated[str, Field(pattern=r"^[A-Z_][A-Z0-9_]*$")]
@@ -22,6 +24,8 @@ class StrictModel(BaseModel):
 class ModelConfig(StrictModel):
     context_tokens: int | None = Field(default=None, ge=2048, le=10_000_000)
     tools: bool = True
+    input_micros_per_million: int | None = Field(default=None, ge=0, le=1_000_000_000)
+    output_micros_per_million: int | None = Field(default=None, ge=0, le=1_000_000_000)
 
 
 class Endpoint(StrictModel):
@@ -114,6 +118,22 @@ class Sandbox(StrictModel):
     pids: int = Field(default=128, ge=32, le=512)
 
 
+class WorkspaceBudget(StrictModel):
+    daily_tokens: int | None = Field(default=None, ge=1, le=10_000_000_000)
+    daily_spend_micros: int | None = Field(default=None, ge=0, le=1_000_000_000_000)
+    max_concurrent: int | None = Field(default=None, ge=1, le=64)
+
+
+class Evaluation(StrictModel):
+    task: str = Field(min_length=1, max_length=16_000)
+    commit: Annotated[str, Field(pattern=r"^(?:[a-f0-9]{40}|[a-f0-9]{64})$")] | None = None
+
+
+class EvidencePolicy(StrictModel):
+    evaluation: Name
+    min_samples: int = Field(default=3, ge=2, le=100)
+
+
 class Workspace(StrictModel):
     path: str
     endpoints: list[Name] = Field(min_length=1, max_length=32)
@@ -123,6 +143,10 @@ class Workspace(StrictModel):
     opencode: bool = False
     checks: list[Check] = Field(default_factory=list, max_length=5)
     protected_checks: list[ProtectedCheck] = Field(default_factory=list, max_length=5)
+    budget: WorkspaceBudget = Field(default_factory=WorkspaceBudget)
+    retention_days: int | None = Field(default=None, ge=1, le=3650)
+    evaluations: dict[Name, Evaluation] = Field(default_factory=dict, max_length=32)
+    evidence_routing: EvidencePolicy | None = None
     max_files: int = Field(default=500, ge=1, le=5000)
     max_file_bytes: int = Field(default=65_536, ge=1024, le=262_144)
 
@@ -156,6 +180,7 @@ class Settings(StrictModel):
     cooldown_s: float = Field(default=10, ge=0, le=300)
     endpoints: dict[Name, Endpoint] = Field(min_length=1, max_length=32)
     sandbox: Sandbox | None = None
+    remote: RemoteConfig | None = None
     pools: dict[Name, Pool] = Field(default_factory=dict, max_length=32)
     workspaces: dict[Name, Workspace] = Field(default_factory=dict, max_length=64)
 
@@ -164,7 +189,31 @@ class Settings(StrictModel):
         for name, endpoint in self.endpoints.items():
             if endpoint.pool is not None and endpoint.pool not in self.pools:
                 raise ValueError(f"endpoint {name} has an unknown pool")
+        if self.remote is not None:
+            provider_envs = {config.key_env for config in self.endpoints.values() if config.key_env}
+            provider_values = {os.getenv(name) for name in provider_envs} - {None, ""}
+            for name, client in self.remote.clients.items():
+                if set(client.workspaces) - self.workspaces.keys():
+                    raise ValueError(f"remote client {name} has an unknown workspace")
+                if (
+                    client.token_env in provider_envs
+                    or os.getenv(client.token_env) in provider_values
+                ):
+                    raise ValueError(
+                        "remote bearer tokens and inference provider keys must be distinct"
+                    )
         for name, workspace in self.workspaces.items():
+            if workspace.evaluations and not (workspace.protected_checks and workspace.writable):
+                raise ValueError(
+                    f"workspace {name} requires protected checks and proposals for evaluations"
+                )
+            if workspace.evidence_routing is not None:
+                if workspace.evidence_routing.evaluation not in workspace.evaluations:
+                    raise ValueError(f"workspace {name} has an unknown routing evaluation")
+                if self.sandbox is None or not is_image_id(self.sandbox.image):
+                    raise ValueError(
+                        "evidence routing requires sandbox.image to pin a local sha256 image ID"
+                    )
             if workspace.protected_checks and not workspace.opencode:
                 raise ValueError(f"workspace {name} requires OpenCode to run its protected checks")
             if workspace.opencode and self.sandbox is None:
@@ -178,12 +227,16 @@ class Settings(StrictModel):
 
     def fingerprint(self) -> str:
         # Order is immaterial because route tie-breaks are explicit.
-        policy = self.model_dump(exclude={"state_dir"})
+        policy = self.model_dump(exclude={"state_dir", "remote"})
         if policy["sandbox"] is None:
             del policy["sandbox"]
         for endpoint in policy["endpoints"].values():
             if not endpoint["openai_stream_usage"]:
                 del endpoint["openai_stream_usage"]
+            for model in endpoint["models"].values():
+                for field in ("input_micros_per_million", "output_micros_per_million"):
+                    if model[field] is None:
+                        del model[field]
         for workspace in policy["workspaces"].values():
             if not workspace["opencode"]:
                 del workspace["opencode"]
@@ -191,8 +244,18 @@ class Settings(StrictModel):
                 del workspace["checks"]
             if not workspace["protected_checks"]:
                 del workspace["protected_checks"]
+            if not any(value is not None for value in workspace["budget"].values()):
+                del workspace["budget"]
+            for field in ("retention_days", "evaluations", "evidence_routing"):
+                if not workspace[field]:
+                    del workspace[field]
         canonical = json.dumps(policy, sort_keys=True)
         return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def is_image_id(image: str) -> bool:
+    prefix, _, digest = image.partition(":")
+    return prefix == "sha256" and len(digest) == 64 and all(c in "0123456789abcdef" for c in digest)
 
 
 def load_settings(path: Path) -> Settings:
@@ -200,6 +263,11 @@ def load_settings(path: Path) -> Settings:
     with path.open("rb") as stream:
         settings = Settings.model_validate(tomllib.load(stream))
     settings.state_dir = str((path.parent / Path(settings.state_dir).expanduser()).resolve())
+    if settings.remote:
+        for field in ("tls_cert", "tls_key"):
+            relative = getattr(settings.remote, field)
+            if relative:
+                setattr(settings.remote, field, str((path.parent / relative).resolve()))
     for workspace in settings.workspaces.values():
         workspace.path = str((path.parent / Path(workspace.path).expanduser()).resolve())
     return settings

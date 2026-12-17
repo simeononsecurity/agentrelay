@@ -67,3 +67,22 @@ context_tokens = 32768
 # executable = "/opt/agentrelay-checks/verify"
 # args = ["--strict"]
 # timeout_s = 60
+
+#
+# See docs/release-0.2.md for evidence and authenticated HTTP setup.
+# Set retention_days = 14 in the workspace table for opt-in expiry.
+#
+# [workspaces.demo.budget]
+# daily_tokens = 500000
+# daily_spend_micros = 2000000
+# max_concurrent = 2
+#
+# [remote]
+# host = "127.0.0.1"
+# port = 8765
+#
+# [remote.clients.reviewer]
+# token_env = "AGENTRELAY_REVIEWER_TOKEN"
+# workspaces = ["demo"]
+# can_submit = false
+# can_cancel = false

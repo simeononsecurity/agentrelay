@@ -10,12 +10,15 @@ from typing import Any
 import httpx
 from pydantic import ValidationError
 
-from .domain import CheckResult, JobRequest, ProtectedCheckResult, RelayError, Usage
+from .combined import combine
+from .controls import BudgetExceeded, BudgetMeter
+from .domain import CheckResult, EvidenceSample, JobRequest, ProtectedCheckResult, RelayError, Usage
+from .evidence import case_key, samples
 from .providers import Provider, ProviderError, ToolCall
 from .routing import select_route
 from .sandbox import SandboxError, run_opencode
 from .service import Relay, Route
-from .stream_usage import TokenTotals, record_usage
+from .stream_usage import record_usage
 from .workspace import Snapshot
 
 LOG = logging.getLogger(__name__)
@@ -34,8 +37,9 @@ COMPLETE_SYSTEM = (
 
 @dataclass(frozen=True)
 class Running:
-    endpoint: str
+    endpoint: str | None
     task: asyncio.Task[None]
+    workspace: str | None
 
 
 async def invoke(snapshot: Snapshot | None, call: ToolCall) -> tuple[str, bool]:
@@ -79,6 +83,7 @@ class Worker:
                 }
                 try:
                     while not stop.is_set():
+                        self.relay.sweep_retention()
                         self.tick(clients)
                         try:
                             await asyncio.wait_for(stop.wait(), timeout=self.interval)
@@ -105,7 +110,13 @@ class Worker:
         remaining = self.settings.max_active - len(self.running)
         if not remaining:
             return
-        occupied = Counter(entry.endpoint for entry in self.running.values())
+        occupied = Counter(
+            entry.endpoint for entry in self.running.values() if entry.endpoint is not None
+        )
+        workspace_load = Counter(
+            entry.workspace for entry in self.running.values() if entry.workspace is not None
+        )
+        observations: dict[tuple[str, str], dict[tuple[str, str], EvidenceSample]] = {}
         occupied_pools: Counter[str] = Counter()
         for endpoint, count in occupied.items():
             pool = self.settings.endpoints[endpoint].pool
@@ -119,27 +130,74 @@ class Worker:
                 )
                 continue
             request = JobRequest.model_validate_json(row["request"])
-            route, decision, has_credential = select_route(
-                request,
-                self.relay.routes(request),
-                occupied,
-                occupied_pools,
-                self.settings.pools,
-                self.cooldown_until,
-                time.monotonic(),
+            workspace = (
+                self.settings.workspaces.get(request.workspace) if request.workspace else None
             )
-            if not has_credential:
-                self.store.reject(job_id, "no eligible route has a worker credential; check config")
-                continue
-            if route is None or not self.store.claim(job_id, route.endpoint, route.model, decision):
-                continue
-            task = asyncio.create_task(
-                self.execute(job_id, request, row["commit_sha"], route, clients[route.endpoint])
+            if workspace and workspace.budget.max_concurrent is not None:
+                if workspace_load[request.workspace] >= workspace.budget.max_concurrent:
+                    continue
+            commit = row["commit_sha"]
+            if request.mode == "combine":
+                if not self.store.claim(job_id, None, None):
+                    continue
+                route = None
+                task = asyncio.create_task(self.execute(job_id, request, commit, None, None))
+            else:
+                policy = workspace.evidence_routing if workspace else None
+                measured = None
+                if (
+                    policy
+                    and request.workspace
+                    and commit
+                    and request.endpoint is None
+                    and request.model is None
+                    and request.mode == "propose"
+                    and request.runner == "opencode"
+                    and self.settings.sandbox
+                ):
+                    configured_case = workspace.evaluations[policy.evaluation]
+                    baseline = configured_case.commit or commit
+                    cohort = (request.workspace, baseline)
+                    if cohort not in observations:
+                        key = case_key(self.relay, request.workspace, policy.evaluation, baseline)
+                        observations[cohort] = samples(
+                            self.relay,
+                            request.workspace,
+                            key,
+                            image_id=self.settings.sandbox.image,
+                        )
+                    measured = observations[cohort]
+                route, decision, has_credential = select_route(
+                    request,
+                    self.relay.routes(request),
+                    occupied,
+                    occupied_pools,
+                    self.settings.pools,
+                    self.cooldown_until,
+                    time.monotonic(),
+                    evidence=measured,
+                    min_samples=policy.min_samples if policy else 3,
+                )
+                if not has_credential:
+                    self.store.reject(
+                        job_id, "no eligible route has a worker credential; check config"
+                    )
+                    continue
+                if route is None or not self.store.claim(
+                    job_id, route.endpoint, route.model, decision
+                ):
+                    continue
+                task = asyncio.create_task(
+                    self.execute(job_id, request, commit, route, clients[route.endpoint])
+                )
+                occupied[route.endpoint] += 1
+                if route.config.pool:
+                    occupied_pools[route.config.pool] += 1
+            self.running[job_id] = Running(
+                route.endpoint if route else None, task, request.workspace
             )
-            self.running[job_id] = Running(route.endpoint, task)
-            occupied[route.endpoint] += 1
-            if route.config.pool:
-                occupied_pools[route.config.pool] += 1
+            if request.workspace is not None:
+                workspace_load[request.workspace] += 1
             remaining -= 1
             if not remaining:
                 break
@@ -149,38 +207,76 @@ class Worker:
         job_id: str,
         request: JobRequest,
         commit: str | None,
-        route: Route,
-        client: httpx.AsyncClient,
+        route: Route | None,
+        client: httpx.AsyncClient | None,
     ) -> None:
         usage = Usage()
+        conflicts: list[str] = []
         try:
             async with asyncio.timeout(self.settings.max_runtime_s):
                 snapshot = None
+                workspace = None
                 if request.workspace is not None and commit is not None:
                     workspace = self.settings.workspaces[request.workspace]
-                    snapshot = await Snapshot.open(workspace, commit, request.mode == "propose")
-                provider = Provider(client, route.config)
+                    snapshot = await Snapshot.open(
+                        workspace,
+                        commit,
+                        request.mode in {"propose", "combine"},
+                    )
                 checks: list[CheckResult] = []
                 protected_checks: list[ProtectedCheckResult] = []
-                if request.runner == "opencode":
+                if request.mode == "combine":
                     if snapshot is None or self.settings.sandbox is None:
-                        raise RelayError("OpenCode requires an approved sandbox and workspace")
-                    proposal = await run_opencode(
-                        self.settings.sandbox,
+                        raise RelayError(
+                            "combined verification requires an approved sandbox and workspace"
+                        )
+                    combined = await combine(
                         snapshot,
+                        [self.store.get_patch(source) for source in request.source_job_ids],
+                        self.settings.sandbox,
                         self.store.directory,
-                        request.task,
-                        route,
-                        provider,
-                        usage,
-                        self.settings.max_turns,
-                        self.settings.max_runtime_s,
                     )
-                    result, patch, checks = proposal.text, proposal.patch, proposal.checks
-                    protected_checks = proposal.protected_checks
+                    patch, checks = combined.patch, combined.checks
+                    protected_checks, conflicts = combined.protected_checks, combined.conflicts
+                    result = "Combined verification completed." if patch else "No combined patch."
                 else:
-                    result = await self.agent(request, route, provider, snapshot, usage)
-                    patch = await snapshot.patch() if snapshot else None
+                    if route is None or client is None:
+                        raise RelayError("job has no assigned inference route")
+                    budget = None
+                    if (
+                        workspace
+                        and request.workspace
+                        and (
+                            workspace.budget.daily_tokens is not None
+                            or workspace.budget.daily_spend_micros is not None
+                        )
+                    ):
+                        budget = BudgetMeter(
+                            self.store,
+                            request.workspace,
+                            workspace.budget,
+                            route.model_config,
+                        )
+                    provider = Provider(client, route.config, budget)
+                    if request.runner == "opencode":
+                        if snapshot is None or self.settings.sandbox is None:
+                            raise RelayError("OpenCode requires an approved sandbox and workspace")
+                        proposal = await run_opencode(
+                            self.settings.sandbox,
+                            snapshot,
+                            self.store.directory,
+                            request.task,
+                            route,
+                            provider,
+                            usage,
+                            self.settings.max_turns,
+                            self.settings.max_runtime_s,
+                        )
+                        result, patch, checks = proposal.text, proposal.patch, proposal.checks
+                        protected_checks = proposal.protected_checks
+                    else:
+                        result = await self.agent(request, route, provider, snapshot, usage)
+                        patch = await snapshot.patch() if snapshot else None
                 paths = sorted(snapshot.changes) if snapshot else []
         except asyncio.CancelledError:
             self.store.finish(
@@ -199,8 +295,10 @@ class Worker:
                 error="job exceeded its time limit",
                 failure_kind="timeout",
             )
+        except BudgetExceeded as error:
+            self.store.finish(job_id, "failed", usage, error=str(error), failure_kind="budget")
         except ProviderError as error:
-            if error.cooldown:
+            if error.cooldown and route is not None:
                 self.cooldown_until[route.endpoint] = time.monotonic() + self.settings.cooldown_s
             self.store.finish(job_id, "failed", usage, error=str(error), failure_kind="provider")
         except RelayError as error:
@@ -221,6 +319,16 @@ class Worker:
                 failure_kind="worker",
             )
         else:
+            if conflicts:
+                self.store.finish(
+                    job_id,
+                    "failed",
+                    usage,
+                    error="combined patches have unresolved conflicts",
+                    failure_kind="conflict",
+                    merge_conflicts=conflicts,
+                )
+                return
             failed_checks = [check.name for check in checks if check.outcome != "passed"]
             failed_checks.extend(
                 f"{check.name} ({check.comparison})"
@@ -256,12 +364,18 @@ class Worker:
         messages: list[dict[str, Any]] = [{"role": "user", "content": request.task}]
         for _ in range(self.settings.max_turns if snapshot else 1):
             usage.requests += 1
-            counts: TokenTotals = (None, None)
             try:
                 turn = await provider.turn(route.model, system, messages, tools)
-                counts = (turn.input_tokens, turn.output_tokens)
-            finally:
-                record_usage(usage, counts)
+            except BudgetExceeded:
+                usage.requests -= 1
+                raise
+            except BaseException:
+                provider.settle_budget((None, None))
+                record_usage(usage, (None, None))
+                raise
+            counts = (turn.input_tokens, turn.output_tokens)
+            provider.settle_budget(counts)
+            record_usage(usage, counts)
             if not turn.calls:
                 if not turn.text.strip():
                     raise RelayError("model returned an empty result")

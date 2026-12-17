@@ -2,7 +2,7 @@
 
 ## MCP interface
 
-AgentRelay serves MCP over local stdio.
+Start local MCP over stdio. For authenticated Streamable HTTP and the descriptive tool names, see the release guide. [AgentRelay 0.2.0](release-0.2.md)
 
 ```sh
 agentrelay --config /absolute/path/to/agentrelay.toml mcp
@@ -85,5 +85,5 @@ Jobs retain their patches when verification fails. `regression`, `fails_on_both`
 1. **Workspace budgets and automatic retention.** Set token or spend ceilings, cap concurrent jobs per workspace, and expire stored prompts and patches on a configurable schedule.
 2. **Evidence-aware routing.** Use representative evaluation tasks, set minimum sample sizes, and trial new models within a defined budget. Record the evidence behind each decision.
 3. **Dependent jobs and review bundles.** Let one task consume an approved patch from another, replay independent patches together, and run protected checks on the combined tree.
-4. **Authenticated Streamable HTTP.** Add scoped client access and an operator view for teams that need AgentRelay outside a local MCP client.
+4. **Remote fleet view.** Surface per-workspace queues, budgets, and audit history to authorized operators.
 5. **Patch review and acceptance feedback.** Record whether a reviewer accepted, revised, or rejected each proposal. Use this evidence alongside verification outcomes in scorecards.

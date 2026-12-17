@@ -32,6 +32,7 @@ BATCH_SCHEMA = (
         id TEXT PRIMARY KEY,
         request_id TEXT UNIQUE,
         request TEXT NOT NULL,
+        request_digest TEXT,
         workspace TEXT NOT NULL,
         commit_sha TEXT NOT NULL,
         submitted_at REAL NOT NULL
@@ -174,12 +175,21 @@ class BatchService:
     def _existing(conn: sqlite3.Connection, request: BatchRequest) -> str | None:
         if request.request_id is None:
             return None
+        from .store import payload_digest
+
         row = conn.execute(
-            "SELECT id, request FROM batches WHERE request_id = ?", (request.request_id,)
+            "SELECT id, request, request_digest FROM batches WHERE request_id = ?",
+            (request.request_id,),
         ).fetchone()
         if row is None:
             return None
-        if BatchRequest.model_validate_json(row["request"]) != request:
+        saved = row["request_digest"]
+        matches = (
+            payload_digest(request.model_dump_json()) == saved
+            if saved is not None
+            else BatchRequest.model_validate_json(row["request"]) == request
+        )
+        if not matches:
             raise RelayError("request_id already belongs to a different batch")
         return row["id"]
 
@@ -200,10 +210,10 @@ class BatchService:
                 raise RelayError(f"batch item {position}: {error}") from error
         commit = await current_commit(self.relay.settings.workspaces[request.workspace])
 
-        batch_id = self._submit(request, jobs, commit)
+        batch_id = self.insert(request, jobs, commit)
         return self.status(batch_id)
 
-    def _submit(self, request: BatchRequest, jobs: list[JobRequest], commit: str) -> str:
+    def insert(self, request: BatchRequest, jobs: list[JobRequest], commit: str) -> str:
         with self.store.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             existing = self._existing(conn, request)

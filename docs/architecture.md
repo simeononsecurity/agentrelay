@@ -39,6 +39,8 @@ Sources for the upstream map. [MCP server](https://github.com/ccebelenski/locala
 
 ```mermaid
 flowchart LR
+    HTTP["Authenticated Streamable HTTP"] --> ACL["Workspace ACL and local audit"]
+    ACL --> Service
     MCP["MCP clients over stdio"] --> Service["Validate job or batch and pin commit"]
     CLI["Local CLI"] --> Service
     Config["Operator-owned TOML"] --> Service
@@ -98,8 +100,9 @@ The repo supports local stdio MCP, terminal monitoring, a built-in repository ru
 | Shipped | Parallel batches | Pin all members to one commit and report shared files and path conflicts. |
 | Shipped | Protected acceptance checks | Run the same image-provided checker on the base and proposed tree and report the comparison. |
 | 2 | Evidence-aware scheduling | Route against evaluation results from comparable tasks and record the selection evidence. |
-| 4 | Authenticated remote MCP and fleet UI | Use Streamable HTTP with identity-bound workspace permissions, rate limits, auditable authorization, and read-only fleet views. Keep local stdio for desktop use. |
-| 5 | Lifecycle and budget controls | Add configurable completed-job retention, explicit artifact export, per-route budgets, and operator-controlled cleanup with documented idempotency expiry. |
+| Shipped | Authenticated remote MCP | Streamable HTTP authenticates callers and enforces per-client workspace permissions. |
+| 4 | Fleet UI | Show authorized operators read-only fleet views, queue activity, and workspace limits. |
+| Shipped | Lifecycle and budget controls | Reserve workspace inference budgets, cap concurrency, and expire configured payloads while retaining retry identities. |
 
 ## Independent architecture review
 

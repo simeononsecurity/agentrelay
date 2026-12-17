@@ -5,8 +5,16 @@ from dataclasses import dataclass
 import httpx
 
 from .config import Endpoint, ModelConfig, Settings
-from .domain import JobDetail, JobRequest, ProbeInfo, RelayError, RouteInfo, WorkspaceInfo
+from .domain import (
+    JobDetail,
+    JobRequest,
+    ProbeInfo,
+    RelayError,
+    RouteInfo,
+    WorkspaceInfo,
+)
 from .providers import Provider
+from .retention import expire_payloads
 from .store import Store
 from .workspace import current_commit
 
@@ -26,9 +34,17 @@ class Relay:
         self.settings = settings
         self.store = store
         self.fingerprint = settings.fingerprint()
+        self._retention_due = 0.0
+
+    def sweep_retention(self) -> None:
+        now = time.monotonic()
+        if now >= self._retention_due:
+            expire_payloads(self.store, self.settings)
+            self._retention_due = now + 60
 
     def routes(self, request: JobRequest) -> list[Route]:
         allowed = self.settings.endpoints.keys()
+        requires_prices = False
         if request.workspace:
             workspace = self.settings.workspaces.get(request.workspace)
             if workspace is None:
@@ -51,6 +67,7 @@ class Relay:
                 ):
                     raise RelayError("OpenCode proposals require at least one configured check")
             allowed = self.settings.endpoints.keys() & set(workspace.endpoints)
+            requires_prices = workspace.budget.daily_spend_micros is not None
         return [
             Route(name, model, config, model_config)
             for name, config in sorted(self.settings.endpoints.items())
@@ -58,6 +75,13 @@ class Relay:
             for model, model_config in sorted(config.models.items())
             if (request.model is None or model == request.model)
             and (request.mode == "complete" or model_config.tools)
+            and (
+                not requires_prices
+                or (
+                    model_config.input_micros_per_million is not None
+                    and model_config.output_micros_per_million is not None
+                )
+            )
         ]
 
     def model_catalog(self) -> list[RouteInfo]:
@@ -109,6 +133,42 @@ class Relay:
         if request.workspace:
             commit = await current_commit(self.settings.workspaces[request.workspace])
         job_id = self.store.submit(request, self.fingerprint, commit, self.settings.max_queue)
+        return self.store.job(job_id)
+
+    def submit_combination(
+        self,
+        workspace: str,
+        source_ids: list[str],
+        request_id: str | None = None,
+    ) -> JobDetail:
+        request = JobRequest(
+            task="Verify selected proposals as one combined patch.",
+            mode="combine",
+            workspace=workspace,
+            source_job_ids=source_ids,
+            request_id=request_id,
+        )
+        existing = self.store.existing(request)
+        if existing is not None:
+            return self.store.job(existing)
+        config = self.settings.workspaces.get(workspace)
+        if (
+            config is None
+            or not config.writable
+            or not config.protected_checks
+            or not self.settings.sandbox
+        ):
+            raise RelayError(
+                "combined verification requires a writable workspace with protected checks"
+            )
+        with self.store.connect() as conn:
+            base = conn.execute(
+                "SELECT commit_sha FROM jobs WHERE id = ? AND workspace = ? AND patch IS NOT NULL",
+                (source_ids[0], workspace),
+            ).fetchone()
+        if base is None or base[0] is None:
+            raise RelayError("source jobs must have available patches for one workspace and base")
+        job_id = self.store.submit(request, self.fingerprint, base[0], self.settings.max_queue)
         return self.store.job(job_id)
 
     async def wait(self, job_id: str, timeout_s: float) -> JobDetail:

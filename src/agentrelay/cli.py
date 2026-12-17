@@ -12,8 +12,12 @@ from pydantic import ValidationError
 
 from .batches import BatchRequest, BatchService
 from .config import load_settings
+from .controls import budget_status
 from .domain import JobRequest, RelayError
+from .evidence import evaluation_report, submit_evaluation
 from .mcp_server import create_server
+from .remote import audit_history, run_remote
+from .retention import expire_payloads
 from .scorecards import scorecards
 from .service import Relay
 from .store import Store
@@ -25,6 +29,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--config", type=Path, default=Path("agentrelay.toml"))
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("mcp", help="serve MCP over stdio")
+    commands.add_parser("mcp-http", help="serve configured authenticated Streamable HTTP")
+    commands.add_parser("expire-payloads", help="run configured retention now")
     commands.add_parser("worker", help="dispatch queued jobs")
     probe = commands.add_parser("check", help="probe configured model catalogs")
     probe.add_argument("--endpoint")
@@ -49,6 +55,20 @@ def parse_args() -> argparse.Namespace:
     for field in ("endpoint", "model", "workspace", "before"):
         scores.add_argument(f"--{field}")
     scores.add_argument("--limit", type=int, default=50)
+    combined = commands.add_parser("combine", help="queue combined patch verification")
+    combined.add_argument("workspace")
+    combined.add_argument("job_ids", nargs="+")
+    combined.add_argument("--request-id")
+    for command in ("evaluate", "evaluation-results"):
+        evaluator = commands.add_parser(command)
+        evaluator.add_argument("workspace")
+        evaluator.add_argument("evaluation")
+    commands.add_parser("budget", help="show workspace limits and UTC-day accounting").add_argument(
+        "workspace",
+    )
+    audit = commands.add_parser("audit-history", help="show authenticated MCP audit records")
+    audit.add_argument("--limit", type=int, default=50)
+    audit.add_argument("--before", type=int)
     for command in ("status", "cancel", "patch"):
         commands.add_parser(command).add_argument("job_id")
     return parser.parse_args()
@@ -103,9 +123,17 @@ def read_batch(source: str) -> BatchRequest:
 
 
 def dispatch(relay: Relay, args: argparse.Namespace) -> int:
+    if args.command not in {"expire-payloads", "mcp-http", "mcp", "worker"}:
+        relay.sweep_retention()
     match args.command:
+        case "expire-payloads":
+            print(json.dumps({"expired": expire_payloads(relay.store, relay.settings)}))
         case "mcp":
             create_server(relay).run(transport="stdio")
+        case "mcp-http":
+            if relay.settings.remote is None:
+                raise RelayError("configure [remote] before starting Streamable HTTP")
+            run_remote(create_server(relay, remote=True), relay.settings.remote, relay.store)
         case "worker":
             asyncio.run(run_worker(relay))
         case "check":
@@ -140,6 +168,24 @@ def dispatch(relay: Relay, args: argparse.Namespace) -> int:
                 before=args.before,
             )
             print(report.model_dump_json(indent=2))
+        case "combine":
+            job = relay.submit_combination(args.workspace, args.job_ids, args.request_id)
+            print(job.model_dump_json(indent=2))
+        case "evaluate":
+            report = asyncio.run(submit_evaluation(relay, args.workspace, args.evaluation))
+            print(report.model_dump_json(indent=2))
+        case "evaluation-results":
+            report = asyncio.run(evaluation_report(relay, args.workspace, args.evaluation))
+            print(report.model_dump_json(indent=2))
+        case "budget":
+            config = relay.settings.workspaces.get(args.workspace)
+            if config is None:
+                raise RelayError("unknown workspace")
+            report = budget_status(relay.store, args.workspace, config.budget)
+            print(report.model_dump_json(indent=2))
+        case "audit-history":
+            audit = audit_history(relay.store, args.limit, args.before)
+            print(audit.model_dump_json(indent=2))
         case "status":
             print(relay.store.job(args.job_id).model_dump_json(indent=2))
         case "cancel":

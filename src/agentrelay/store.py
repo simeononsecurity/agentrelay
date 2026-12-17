@@ -1,4 +1,5 @@
 import fcntl
+import hashlib
 import json
 import os
 import sqlite3
@@ -47,6 +48,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     protected_checks TEXT NOT NULL DEFAULT '[]',
     routing TEXT,
     failure_kind TEXT,
+    request_digest TEXT,
+    artifact_expired INTEGER NOT NULL DEFAULT 0,
+    merge_conflicts TEXT NOT NULL DEFAULT '[]',
     patch TEXT
 );
 CREATE INDEX IF NOT EXISTS job_queue ON jobs(status, submitted_at, id);
@@ -57,6 +61,29 @@ ROUTE_INDEX = """
 CREATE INDEX IF NOT EXISTS job_route_started ON jobs(started_at, endpoint, model)
 WHERE started_at IS NOT NULL
 """
+
+RELEASE_SCHEMA = (
+    """
+    CREATE TABLE IF NOT EXISTS combine_sources (
+        job_id TEXT NOT NULL REFERENCES jobs(id),
+        source_id TEXT NOT NULL REFERENCES jobs(id),
+        PRIMARY KEY(job_id, source_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS combine_source_refs ON combine_sources(source_id, job_id)",
+    "CREATE INDEX IF NOT EXISTS retention_ready ON jobs(workspace, finished_at) "
+    "WHERE artifact_expired = 0",
+    """
+    CREATE INDEX IF NOT EXISTS evaluation_job_history
+    ON jobs(workspace, json_extract(request, '$.evidence_key'), finished_at)
+    WHERE finished_at IS NOT NULL
+    """,
+)
+
+
+def payload_digest(payload: str) -> str:
+    return hashlib.sha256(payload.encode()).hexdigest()
+
 
 SUMMARY_SQL = """
 id, status, mode, workspace, endpoint, model, commit_sha AS "commit",
@@ -76,18 +103,20 @@ class Store:
             fcntl.flock(lock, fcntl.LOCK_EX)
             conn.execute("PRAGMA journal_mode = WAL")
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version == 3:
+            if version == 4:
                 return
-            if version not in {0, 1, 2}:
+            if version not in {0, 1, 2, 3}:
                 raise RelayError("job database schema is newer than this version of AgentRelay")
             from .batches import BATCH_SCHEMA
+            from .controls import BUDGET_SCHEMA
+            from .remote import AUDIT_SCHEMA
 
             conn.execute("BEGIN IMMEDIATE")
             if version == 0:
                 for statement in SCHEMA.split(";"):
                     if statement.strip():
                         conn.execute(statement)
-            else:
+            elif version < 3:
                 if version == 1:
                     conn.execute("ALTER TABLE jobs ADD COLUMN checks TEXT NOT NULL DEFAULT '[]'")
                 conn.execute(
@@ -98,7 +127,19 @@ class Store:
             conn.execute(ROUTE_INDEX)
             for statement in BATCH_SCHEMA:
                 conn.execute(statement)
-            conn.execute("PRAGMA user_version = 3")
+            if version != 0:
+                conn.execute("ALTER TABLE jobs ADD COLUMN request_digest TEXT")
+                conn.execute(
+                    "ALTER TABLE jobs ADD COLUMN artifact_expired INTEGER NOT NULL DEFAULT 0"
+                )
+                conn.execute(
+                    "ALTER TABLE jobs ADD COLUMN merge_conflicts TEXT NOT NULL DEFAULT '[]'"
+                )
+            if version == 3:
+                conn.execute("ALTER TABLE batches ADD COLUMN request_digest TEXT")
+            for statement in (*RELEASE_SCHEMA, *BUDGET_SCHEMA, *AUDIT_SCHEMA):
+                conn.execute(statement)
+            conn.execute("PRAGMA user_version = 4")
             conn.commit()
 
     @contextmanager
@@ -124,11 +165,18 @@ class Store:
         if request.request_id is None:
             return None
         row = conn.execute(
-            "SELECT id, request FROM jobs WHERE request_id = ?", (request.request_id,)
+            "SELECT id, request, request_digest FROM jobs WHERE request_id = ?",
+            (request.request_id,),
         ).fetchone()
         if row is None:
             return None
-        if JobRequest.model_validate_json(row["request"]) != request:
+        digest = row["request_digest"]
+        matches = (
+            payload_digest(request.model_dump_json()) == digest
+            if digest is not None
+            else JobRequest.model_validate_json(row["request"]) == request
+        )
+        if not matches:
             raise RelayError("request_id already belongs to a different job")
         return row["id"]
 
@@ -147,7 +195,25 @@ class Store:
                 >= limit
             ):
                 raise RelayError("job queue is full; wait for jobs to start or cancel queued work")
+            if request.source_job_ids:
+                if commit is None:
+                    raise RelayError("combined verification requires a common base")
+                for source in request.source_job_ids:
+                    row = conn.execute(
+                        "SELECT commit_sha, patch IS NOT NULL FROM jobs "
+                        "WHERE id = ? AND workspace = ? "
+                        "AND status IN ('succeeded', 'failed')",
+                        (source, request.workspace),
+                    ).fetchone()
+                    if row is None or row[0] != commit or not row[1]:
+                        raise RelayError(
+                            "source jobs must have available patches for one workspace and base"
+                        )
             job_id = self.insert_queued(conn, request, fingerprint, commit)
+            conn.executemany(
+                "INSERT INTO combine_sources(job_id, source_id) VALUES (?, ?)",
+                [(job_id, source) for source in request.source_job_ids],
+            )
             conn.commit()
         return job_id
 
@@ -179,7 +245,7 @@ class Store:
         with self.connect() as conn:
             row = conn.execute(
                 f"SELECT {SUMMARY_SQL}, request, result, error, usage, changed_paths, checks, "
-                "protected_checks, routing, failure_kind "
+                "protected_checks, routing, failure_kind, artifact_expired, merge_conflicts "
                 "FROM jobs WHERE id = ?",
                 (job_id,),
             ).fetchone()
@@ -190,29 +256,46 @@ class Store:
         values["usage"] = Usage.model_validate_json(values["usage"])
         values["changed_paths"] = json.loads(values["changed_paths"])
         values["checks"] = json.loads(values["checks"])
+        values["merge_conflicts"] = json.loads(values["merge_conflicts"])
         values["protected_checks"] = json.loads(values["protected_checks"])
         if values["routing"] is not None:
             values["routing"] = RouteDecision.model_validate_json(values["routing"])
         return JobDetail(
             **values,
             runner=request.runner,
+            source_job_ids=request.source_job_ids,
+            evaluation=request.evaluation,
             requested_endpoint=request.endpoint,
             requested_model=request.model,
         )
 
-    def jobs(self, limit: int, before: str | None, status: Status | None) -> JobsPage:
+    def jobs(
+        self,
+        limit: int,
+        before: str | None,
+        status: Status | None,
+        *,
+        workspaces: frozenset[str] | None = None,
+    ) -> JobsPage:
         with self.connect() as conn:
             cursor = None
             if before is not None:
                 cursor = conn.execute(
-                    "SELECT submitted_at, id FROM jobs WHERE id = ?", (before,)
+                    "SELECT submitted_at, id, workspace FROM jobs WHERE id = ?", (before,)
                 ).fetchone()
-                if cursor is None:
+                if cursor is None or (
+                    workspaces is not None and cursor["workspace"] not in workspaces
+                ):
                     raise RelayError("unknown pagination cursor")
+            if workspaces is not None and not workspaces:
+                return JobsPage(jobs=[])
             predicates, params = [], []
+            if workspaces is not None:
+                predicates.append("workspace IN (" + ", ".join("?" for _ in workspaces) + ")")
+                params.extend(sorted(workspaces))
             if cursor is not None:
                 predicates.append("(submitted_at, id) < (?, ?)")
-                params.extend(cursor)
+                params.extend((cursor["submitted_at"], cursor["id"]))
             if status is not None:
                 predicates.append("status = ?")
                 params.append(status)
@@ -327,6 +410,7 @@ class Store:
         checks: list[CheckResult] | None = None,
         protected_checks: list[ProtectedCheckResult] | None = None,
         failure_kind: FailureKind | None = None,
+        merge_conflicts: list[str] | None = None,
     ) -> None:
         with self.connect() as conn:
             conn.execute(
@@ -339,7 +423,8 @@ class Store:
                     changed_paths = CASE WHEN cancel_requested THEN '[]' ELSE ? END,
                     checks = CASE WHEN cancel_requested THEN '[]' ELSE ? END,
                     protected_checks = CASE WHEN cancel_requested THEN '[]' ELSE ? END,
-                    failure_kind = CASE WHEN cancel_requested THEN NULL ELSE ? END
+                    failure_kind = CASE WHEN cancel_requested THEN NULL ELSE ? END,
+                    merge_conflicts = CASE WHEN cancel_requested THEN '[]' ELSE ? END
                 WHERE id = ? AND status = 'running'
                 """,
                 (
@@ -353,6 +438,7 @@ class Store:
                     json.dumps([check.model_dump() for check in checks or []]),
                     json.dumps([check.model_dump() for check in protected_checks or []]),
                     failure_kind,
+                    json.dumps(merge_conflicts or []),
                     job_id,
                 ),
             )

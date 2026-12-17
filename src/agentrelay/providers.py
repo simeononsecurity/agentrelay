@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 
 from .config import Endpoint
+from .controls import BudgetMeter
 from .domain import ProbeInfo, RelayError
 
 MAX_RESPONSE_BYTES = 1_000_000
@@ -41,9 +42,19 @@ def token_count(value: Any) -> int | None:
 
 
 class Provider:
-    def __init__(self, client: httpx.AsyncClient, endpoint: Endpoint):
+    def __init__(
+        self,
+        client: httpx.AsyncClient,
+        endpoint: Endpoint,
+        budget: BudgetMeter | None = None,
+    ):
         self.client = client
         self.endpoint = endpoint
+        self.budget = budget
+
+    def settle_budget(self, counts: tuple[int | None, int | None]) -> None:
+        if self.budget is not None:
+            self.budget.settle(counts)
 
     @asynccontextmanager
     async def stream(
@@ -76,6 +87,26 @@ class Provider:
             content = json.dumps(body, separators=(",", ":"), allow_nan=False).encode()
             if len(content) > self.endpoint.max_request_bytes:
                 raise ProviderError("request byte budget exceeded; narrow the task or context")
+        if (
+            method == "POST"
+            and content is not None
+            and body is not None
+            and self.budget is not None
+        ):
+            token_field = (
+                "max_tokens"
+                if self.endpoint.protocol == "anthropic"
+                else self.endpoint.openai_token_field
+            )
+            requested = body.get(token_field)
+            if (
+                type(requested) is not int
+                or not 1 <= requested <= self.endpoint.max_output_tokens
+                or type(body.get("n", 1)) is not int
+                or body.get("n", 1) != 1
+            ):
+                raise ProviderError("request must fit the configured single-response output budget")
+            self.budget.reserve(len(content), requested)
         timeout = min(self.endpoint.timeout_s, 10) if method == "GET" else self.endpoint.timeout_s
         try:
             async with (

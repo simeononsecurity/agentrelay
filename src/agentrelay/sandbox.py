@@ -14,6 +14,7 @@ from typing import Any
 from uuid import uuid4
 
 from .config import Check, ProtectedCheck, Sandbox
+from .controls import BudgetExceeded
 from .domain import CheckResult, ProtectedCheckResult, RelayError, Usage
 from .providers import Provider, ProviderError
 from .sandbox_workspace import collect_changes, export_snapshot, materialize_tree
@@ -356,11 +357,17 @@ async def generate(
                     if usage.requests >= max_turns:
                         raise SandboxError("OpenCode exceeded its inference request budget")
                     usage.requests += 1
-                    counts: TokenTotals = (None, None)
                     try:
                         counts = await forward(process, provider, route, frame)
-                    finally:
-                        record_usage(usage, counts)
+                    except BudgetExceeded:
+                        usage.requests -= 1
+                        raise
+                    except BaseException:
+                        provider.settle_budget((None, None))
+                        record_usage(usage, (None, None))
+                        raise
+                    provider.settle_budget(counts)
+                    record_usage(usage, counts)
                 case "text" if isinstance(frame.get("text"), str):
                     chunk = frame["text"]
                     size += len(chunk)
@@ -446,6 +453,31 @@ def compare_protected(
     )
 
 
+async def verify_workspace_patch(
+    docker: Docker,
+    entry: Path,
+    snapshot: Snapshot,
+    directory: Path,
+    before: dict[str, bytes],
+    after: dict[str, bytes],
+) -> tuple[list[CheckResult], list[ProtectedCheckResult]]:
+    workspace = snapshot.workspace
+    candidate = directory / "candidate"
+    materialize_tree(snapshot, candidate, after)
+    protected: list[ProtectedCheckResult] = []
+    if workspace.protected_checks:
+        base = directory / "base"
+        materialize_tree(snapshot, base, before)
+        for check in workspace.protected_checks:
+            base_result = await check_in_container(docker, base, entry, check)
+            candidate_result = await check_in_container(docker, candidate, entry, check)
+            protected.append(compare_protected(base_result, candidate_result, docker.image_id))
+    checks = [
+        await check_in_container(docker, candidate, entry, check) for check in workspace.checks
+    ]
+    return checks, protected
+
+
 async def run_opencode(
     config: Sandbox,
     snapshot: Snapshot,
@@ -479,23 +511,9 @@ async def run_opencode(
         )
         after = await collect_changes(snapshot, workspace, before)
         patch = await snapshot.patch()
-        checks: list[CheckResult] = []
-        protected: list[ProtectedCheckResult] = []
-        if patch:
-            if snapshot.workspace.protected_checks:
-                base = directory / "base"
-                candidate = directory / "candidate"
-                materialize_tree(snapshot, base, before)
-                materialize_tree(snapshot, candidate, after)
-                for check in snapshot.workspace.protected_checks:
-                    base_result = await check_in_container(docker, base, entry, check)
-                    candidate_result = await check_in_container(docker, candidate, entry, check)
-                    protected.append(
-                        compare_protected(base_result, candidate_result, docker.image_id)
-                    )
-                workspace = candidate
-            checks = [
-                await check_in_container(docker, workspace, entry, check)
-                for check in snapshot.workspace.checks
-            ]
+        checks, protected = (
+            await verify_workspace_patch(docker, entry, snapshot, directory, before, after)
+            if patch
+            else ([], [])
+        )
         return ContainerResult(text, checks, patch, protected)

@@ -1,12 +1,14 @@
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, computed_field, field_validator, model_validator
 
 from .config import ModelId, Name, StrictModel
 
-Mode = Literal["inspect", "propose", "complete"]
+Mode = Literal["inspect", "propose", "complete", "combine"]
 Runner = Literal["builtin", "opencode"]
-FailureKind = Literal["provider", "verification", "timeout", "sandbox", "worker", "policy"]
+FailureKind = Literal[
+    "provider", "verification", "timeout", "sandbox", "worker", "policy", "budget", "conflict"
+]
 Comparison = Literal["passed_both", "regression", "fails_on_both", "fixed", "inconclusive"]
 RouteState = Literal[
     "available", "credential_missing", "capacity", "shared_pool_capacity", "cooldown"
@@ -17,6 +19,7 @@ RouteReason = Literal[
     "configured_priority",
     "lower_utilization",
     "stable_order",
+    "benchmark_pass_rate",
 ]
 Status = Literal["queued", "running", "succeeded", "failed", "cancelled", "interrupted"]
 JobId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
@@ -36,6 +39,9 @@ class JobRequest(StrictModel):
     endpoint: Name | None = None
     model: ModelId | None = None
     request_id: RequestId | None = None
+    source_job_ids: list[JobId] = Field(default_factory=list, max_length=12)
+    evaluation: Name | None = None
+    evidence_key: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")] | None = None
 
     @field_validator("task")
     @classmethod
@@ -48,6 +54,20 @@ class JobRequest(StrictModel):
     def check_workspace(self) -> "JobRequest":
         if (self.workspace is None) != (self.mode == "complete"):
             raise ValueError("inspect and propose require a workspace; complete uses no workspace")
+        if self.mode == "combine":
+            if (
+                len(set(self.source_job_ids)) != len(self.source_job_ids)
+                or len(self.source_job_ids) < 2
+            ):
+                raise ValueError("combined verification requires at least two distinct jobs")
+            if self.runner != "builtin" or self.endpoint is not None or self.model is not None:
+                raise ValueError("combined verification does not select an inference route")
+        elif self.source_job_ids:
+            raise ValueError("source jobs require combined verification")
+        if (self.evaluation is None) != (self.evidence_key is None):
+            raise ValueError("evaluation jobs require cohort evidence")
+        if self.evaluation is not None and (self.mode != "propose" or self.runner != "opencode"):
+            raise ValueError("evaluations require a protected OpenCode proposal")
         if self.runner == "opencode":
             if self.mode == "complete":
                 raise ValueError("OpenCode runner requires a workspace")
@@ -106,6 +126,18 @@ class RouteCandidate(BaseModel):
     cooldown_remaining_s: float | None = None
 
 
+class EvidenceSample(BaseModel):
+    endpoint: Name
+    model: ModelId
+    samples: int
+    passed: int
+
+    @computed_field
+    @property
+    def pass_rate(self) -> float | None:
+        return self.passed / self.samples if self.samples else None
+
+
 class RouteDecision(BaseModel):
     reason: RouteReason
     selected_endpoint: Name
@@ -113,6 +145,7 @@ class RouteDecision(BaseModel):
     requested_endpoint: Name | None
     requested_model: ModelId | None
     candidates: list[RouteCandidate]
+    evidence: list[EvidenceSample] = Field(default_factory=list)
 
 
 class JobDetail(JobSummary):
@@ -127,6 +160,10 @@ class JobDetail(JobSummary):
     error: str | None = None
     usage: Usage = Field(default_factory=Usage)
     changed_paths: list[str] = Field(default_factory=list)
+    source_job_ids: list[JobId] = Field(default_factory=list)
+    merge_conflicts: list[str] = Field(default_factory=list)
+    evaluation: Name | None = None
+    artifact_expired: bool = False
 
 
 class JobsPage(BaseModel):

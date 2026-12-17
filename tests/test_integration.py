@@ -538,7 +538,15 @@ def test_v1_store_migrates_running_and_idempotent_submissions(tmp_path):
             line
             for line in SCHEMA.splitlines()
             if not line.strip().startswith(
-                ("checks ", "protected_checks ", "routing ", "failure_kind ")
+                (
+                    "checks ",
+                    "protected_checks ",
+                    "routing ",
+                    "failure_kind ",
+                    "request_digest ",
+                    "artifact_expired ",
+                    "merge_conflicts ",
+                )
             )
         )
         conn.executescript(legacy)
@@ -553,7 +561,7 @@ def test_v1_store_migrates_running_and_idempotent_submissions(tmp_path):
         conn.close()
     store = Store(directory)
     with store.connect() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
     assert store.existing(request) == "1" * 32
     assert store.job("1" * 32).runner == "builtin"
     assert store.job("1" * 32).checks == []

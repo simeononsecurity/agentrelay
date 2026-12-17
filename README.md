@@ -2,6 +2,8 @@
 
 AgentRelay lets an MCP client delegate coding tasks and text completions to several model APIs at once. A separate worker runs jobs, applies routing and concurrency limits, and records results in SQLite. Coding jobs inspect an approved Git commit or return a patch for review.
 
+See [AgentRelay 0.2.0](docs/release-0.2.md) for combined patch verification, benchmark routing, workspace limits, retention, authenticated Streamable HTTP, and descriptive MCP tool names.
+
 ## Start
 
 Requires Git, Python 3.12–3.15, and macOS or Linux. The following commands use uv.
@@ -78,7 +80,7 @@ Use the optional [sandboxed OpenCode runner](docs/opencode.md) to run configured
 
 Each coding job reads committed text at the HEAD captured on submission. Limit `include` and `exclude` to paths fit for the configured model providers. Patterns match against repository-relative paths, with `*` matching across directory separators. The built-in runner omits untracked files, symlinks, submodules, binaries, and paths outside scope. It lets models list and read files and, in proposal mode, stage text edits in memory. The optional OpenCode runner works on a disposable snapshot and runs configured verification commands in a separate container.
 
-Job state and artifacts live in a user-owned local directory with mode `0700`. The database retains task text, results and patches. Use a local disk and treat its backups as source data. Provider keys come from environment variables. A worker sends a key only to its configured API root using the selected protocol. TLS is required outside loopback unless the operator explicitly allows HTTP. MCP uses local stdio within one trust boundary.
+Job state and artifacts live in a user-owned local directory with mode `0700`. The database retains task text, results and patches. Use a local disk and treat its backups as source data. Provider keys come from environment variables. A worker sends a key only to its configured API root using the selected protocol. TLS is required outside loopback unless the operator explicitly allows HTTP. MCP supports local stdio and opt-in authenticated Streamable HTTP.
 
 See [Architecture and upstream analysis](docs/architecture.md) for the diagrams, design decisions and roadmap.
 
