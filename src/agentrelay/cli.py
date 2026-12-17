@@ -1,0 +1,135 @@
+import argparse
+import asyncio
+import json
+import logging
+import signal
+import sqlite3
+import sys
+import tomllib
+from pathlib import Path
+
+from pydantic import ValidationError
+
+from .config import load_settings
+from .domain import JobRequest, RelayError
+from .mcp_server import create_server
+from .service import Relay
+from .store import Store
+from .worker import Worker
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Local-first MCP model delegation")
+    parser.add_argument("--config", type=Path, default=Path("agentrelay.toml"))
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("mcp", help="serve MCP over stdio")
+    commands.add_parser("worker", help="dispatch queued jobs")
+    probe = commands.add_parser("check", help="probe configured model catalogs")
+    probe.add_argument("--endpoint")
+    monitor = commands.add_parser("monitor", help="follow recent jobs in the terminal")
+    monitor.add_argument("--once", action="store_true")
+    monitor.add_argument("--interval", type=float, default=3)
+    submit = commands.add_parser("submit", help="queue a task and print the job as JSON")
+    submit.add_argument("task", help="task text, or - to read stdin")
+    submit.add_argument("--workspace")
+    submit.add_argument("--mode", choices=["complete", "inspect", "propose"], default="inspect")
+    submit.add_argument("--endpoint")
+    submit.add_argument("--model")
+    submit.add_argument("--request-id")
+    for command in ("status", "cancel", "patch"):
+        commands.add_parser(command).add_argument("job_id")
+    return parser.parse_args()
+
+
+async def run_worker(relay: Relay) -> None:
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(signum, stop.set)
+    await Worker(relay).run(stop)
+
+
+async def check(relay: Relay, endpoint: str | None) -> int:
+    result = await relay.probe(endpoint)
+    print(json.dumps([row.model_dump() for row in result], indent=2))
+    return int(any(not row.reachable or row.missing_models for row in result))
+
+
+async def monitor(relay: Relay, *, once: bool, interval: float) -> None:
+    if not 0.25 <= interval <= 3600:
+        raise RelayError("monitor interval must be between 0.25 and 3600 seconds")
+    previous = None
+    while True:
+        jobs = relay.store.jobs(20, None, None).jobs
+        if jobs != previous:
+            print(
+                "JOB ID                            STATUS       WORKSPACE        ENDPOINT",
+                flush=True,
+            )
+            for job in jobs:
+                print(
+                    f"{job.id}  {job.status:11}  {job.workspace or '-':15}  {job.endpoint or '-'}",
+                    flush=True,
+                )
+            previous = jobs
+        if once:
+            return
+        await asyncio.sleep(interval)
+
+
+def dispatch(relay: Relay, args: argparse.Namespace) -> int:
+    match args.command:
+        case "mcp":
+            create_server(relay).run(transport="stdio")
+        case "worker":
+            asyncio.run(run_worker(relay))
+        case "check":
+            return asyncio.run(check(relay, args.endpoint))
+        case "monitor":
+            asyncio.run(monitor(relay, once=args.once, interval=args.interval))
+        case "submit":
+            task = sys.stdin.read(16_001) if args.task == "-" else args.task
+            request = JobRequest(
+                task=task,
+                mode=args.mode,
+                workspace=args.workspace,
+                model=args.model,
+                endpoint=args.endpoint,
+                request_id=args.request_id,
+            )
+            print(asyncio.run(relay.submit(request)).model_dump_json(indent=2))
+        case "status":
+            print(relay.store.job(args.job_id).model_dump_json(indent=2))
+        case "cancel":
+            print(relay.store.cancel(args.job_id).model_dump_json(indent=2))
+        case "patch":
+            sys.stdout.write(relay.store.get_patch(args.job_id).patch)
+    return 0
+
+
+def main() -> None:
+    args = parse_args()
+    logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
+    try:
+        settings = load_settings(args.config)
+        relay = Relay(settings, Store(Path(settings.state_dir)))
+        status = dispatch(relay, args)
+    except ValidationError as error:
+        # Keep submitted text, environment values and raw configuration out of diagnostics.
+        for issue in error.errors(include_input=False, include_context=False, include_url=False):
+            location = ".".join(map(str, issue["loc"])) or "settings or job"
+            print(f"{location}: {issue['msg']}", file=sys.stderr)
+        status = 2
+    except RelayError as error:
+        print(str(error), file=sys.stderr)
+        status = 2
+    except (OSError, sqlite3.Error, tomllib.TOMLDecodeError) as error:
+        print(f"AgentRelay setup or storage failure ({type(error).__name__})", file=sys.stderr)
+        status = 2
+    except KeyboardInterrupt:
+        status = 130
+    raise SystemExit(status)
+
+
+if __name__ == "__main__":
+    main()

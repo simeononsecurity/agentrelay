@@ -1,0 +1,283 @@
+import asyncio
+import json
+import time
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+
+from .config import Endpoint
+from .domain import ProbeInfo, RelayError
+
+MAX_RESPONSE_BYTES = 1_000_000
+
+
+class ProviderError(RelayError):
+    def __init__(self, message: str, *, cooldown: bool = False):
+        super().__init__(message)
+        self.cooldown = cooldown
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    id: str
+    name: str
+    arguments: dict[str, Any] | None
+
+
+@dataclass(frozen=True)
+class Turn:
+    text: str
+    calls: list[ToolCall]
+    assistant: dict[str, Any]
+    input_tokens: int | None
+    output_tokens: int | None
+
+
+def token_count(value: Any) -> int | None:
+    return value if type(value) is int and 0 <= value <= 1_000_000_000 else None
+
+
+class Provider:
+    def __init__(self, client: httpx.AsyncClient, endpoint: Endpoint):
+        self.client = client
+        self.endpoint = endpoint
+
+    async def request(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        key = self.endpoint.key()
+        if self.endpoint.key_env and not key:
+            raise ProviderError("endpoint credential is missing from the worker environment")
+        if key and not all(33 <= ord(char) <= 126 for char in key):
+            raise ProviderError("endpoint credential contains invalid header characters")
+        headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
+        if self.endpoint.protocol == "anthropic":
+            headers["anthropic-version"] = "2023-06-01"
+            if key:
+                headers["x-api-key"] = key
+        elif key:
+            headers["Authorization"] = "Bearer " + key
+
+        content = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            content = json.dumps(body, separators=(",", ":"), allow_nan=False).encode()
+            if len(content) > self.endpoint.max_request_bytes:
+                raise ProviderError("request byte budget exceeded; narrow the task or context")
+        timeout = min(self.endpoint.timeout_s, 10) if method == "GET" else self.endpoint.timeout_s
+        try:
+            async with (
+                asyncio.timeout(timeout),
+                self.client.stream(
+                    method,
+                    self.endpoint.base_url.rstrip("/") + path,
+                    headers=headers,
+                    content=content,
+                    timeout=timeout,
+                    follow_redirects=False,
+                ) as response,
+            ):
+                if not response.is_success:
+                    code = response.status_code
+                    raise ProviderError(
+                        f"endpoint returned HTTP {code}; check configuration or provider logs",
+                        cooldown=code in {408, 429} or code >= 500,
+                    )
+                if response.headers.get("content-encoding", "identity").lower() != "identity":
+                    raise ProviderError("endpoint returned an unsupported content encoding")
+                data = bytearray()
+                async for chunk in response.aiter_raw():
+                    if len(data) + len(chunk) > MAX_RESPONSE_BYTES:
+                        raise ProviderError("endpoint response exceeded the size limit")
+                    data.extend(chunk)
+        except (httpx.RequestError, TimeoutError):
+            raise ProviderError("endpoint request failed or timed out", cooldown=True) from None
+        try:
+            payload = json.loads(data)
+            if isinstance(payload, dict):
+                return payload
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            pass
+        raise ProviderError("endpoint returned an invalid JSON object")
+
+    async def models(self, name: str) -> ProbeInfo:
+        started = time.monotonic()
+        served, missing, error = [], [], None
+        try:
+            payload = await self.request("GET", "/models")
+            entries = payload.get("data")
+            if not isinstance(entries, list):
+                raise ProviderError("endpoint returned an invalid model catalog")
+            served = sorted(
+                {
+                    entry["id"]
+                    for entry in entries
+                    if isinstance(entry, dict)
+                    and isinstance(entry.get("id"), str)
+                    and 0 < len(entry["id"]) <= 160
+                    and all(32 <= ord(char) < 0xD800 or 0xE000 <= ord(char) for char in entry["id"])
+                }
+            )
+            missing = sorted(self.endpoint.models.keys() - set(served))
+        except ProviderError as failure:
+            error = str(failure)
+        return ProbeInfo(
+            endpoint=name,
+            reachable=error is None,
+            served_models=served[:100],
+            missing_models=missing,
+            error=error,
+            latency_ms=int((time.monotonic() - started) * 1000),
+        )
+
+    async def turn(
+        self,
+        model: str,
+        system: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+    ) -> Turn:
+        anthropic = self.endpoint.protocol == "anthropic"
+        payload: dict[str, Any] = {"model": model}
+        if anthropic:
+            path = "/messages"
+            payload.update(
+                system=system, messages=messages, max_tokens=self.endpoint.max_output_tokens
+            )
+            if tools:
+                payload["tools"] = [
+                    {
+                        "name": t["name"],
+                        "description": t["description"],
+                        "input_schema": t["schema"],
+                    }
+                    for t in tools
+                ]
+        else:
+            path = "/chat/completions"
+            payload["messages"] = [{"role": "system", "content": system}, *messages]
+            payload[self.endpoint.openai_token_field] = self.endpoint.max_output_tokens
+            if tools:
+                payload["tools"] = [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": t["name"],
+                            "description": t["description"],
+                            "parameters": t["schema"],
+                        },
+                    }
+                    for t in tools
+                ]
+        result = await self.request("POST", path, payload)
+        try:
+            turn = self._anthropic_turn(result) if anthropic else self._openai_turn(result)
+            if (
+                len(turn.calls) > 12
+                or len({call.id for call in turn.calls}) != len(turn.calls)
+                or any(not call.id or len(call.id) > 256 for call in turn.calls)
+            ):
+                raise ValueError
+            # Ensure provider text is safe to persist and later return via MCP.
+            turn.text.encode("utf-8")
+            return turn
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError, RecursionError):
+            raise ProviderError(
+                "endpoint returned an invalid or unsupported model response"
+            ) from None
+
+    @staticmethod
+    def _openai_turn(result: dict[str, Any]) -> Turn:
+        choice = result["choices"][0]
+        if choice["finish_reason"] in {"length", "content_filter"}:
+            raise ProviderError("endpoint stopped before completion; check output limits or policy")
+        message = choice["message"]
+        raw_calls = message.get("tool_calls") or []
+        calls = []
+        for raw in raw_calls:
+            function = raw["function"]
+            call_id, name, args = raw["id"], function["name"], function["arguments"]
+            if not all(isinstance(item, str) for item in (call_id, name, args)):
+                raise ValueError
+            try:
+                arguments = json.loads(args)
+            except (ValueError, RecursionError):
+                arguments = None
+            calls.append(
+                ToolCall(call_id, name, arguments if isinstance(arguments, dict) else None)
+            )
+        text = message.get("content") or ""
+        assistant = {"role": "assistant", "content": message.get("content")}
+        if raw_calls:
+            assistant["tool_calls"] = raw_calls
+        usage = result.get("usage") or {}
+        return Turn(
+            text,
+            calls,
+            assistant,
+            token_count(usage.get("prompt_tokens")),
+            token_count(usage.get("completion_tokens")),
+        )
+
+    @staticmethod
+    def _anthropic_turn(result: dict[str, Any]) -> Turn:
+        if result["stop_reason"] not in {"end_turn", "tool_use", "stop_sequence"}:
+            raise ProviderError("endpoint stopped before completion; check output limits or policy")
+        blocks = result["content"]
+        calls, text_parts = [], []
+        for block in blocks:
+            if block["type"] == "text":
+                text_parts.append(block["text"])
+            elif block["type"] == "tool_use":
+                call_id, name, arguments = block["id"], block["name"], block["input"]
+                if not isinstance(call_id, str) or not isinstance(name, str):
+                    raise ValueError
+                calls.append(
+                    ToolCall(call_id, name, arguments if isinstance(arguments, dict) else None)
+                )
+            else:
+                raise ValueError
+        usage = result.get("usage") or {}
+        input_tokens = token_count(usage.get("input_tokens"))
+        if input_tokens is not None:
+            input_tokens += token_count(usage.get("cache_read_input_tokens")) or 0
+            input_tokens += token_count(usage.get("cache_creation_input_tokens")) or 0
+        return Turn(
+            "".join(text_parts),
+            calls,
+            {"role": "assistant", "content": blocks},
+            input_tokens,
+            token_count(usage.get("output_tokens")),
+        )
+
+    def append_results(
+        self,
+        messages: list[dict[str, Any]],
+        turn: Turn,
+        results: list[tuple[str, bool]],
+    ) -> None:
+        messages.append(turn.assistant)
+        if self.endpoint.protocol == "anthropic":
+            messages.append(
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": call.id,
+                            "content": content,
+                            "is_error": error,
+                        }
+                        for call, (content, error) in zip(turn.calls, results, strict=True)
+                    ],
+                }
+            )
+        else:
+            messages.extend(
+                {"role": "tool", "tool_call_id": call.id, "content": content}
+                for call, (content, _) in zip(turn.calls, results, strict=True)
+            )

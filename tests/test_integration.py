@@ -1,0 +1,459 @@
+import asyncio
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import httpx
+import pytest
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+from agentrelay.config import Settings
+from agentrelay.domain import JobRequest, RelayError, Usage
+from agentrelay.service import Relay
+from agentrelay.store import Store
+from agentrelay.worker import Worker
+from agentrelay.workspace import Snapshot
+
+
+class Body(httpx.AsyncByteStream):
+    def __init__(self, value):
+        self.data = json.dumps(value).encode()
+
+    async def __aiter__(self):
+        yield self.data
+
+
+def response(payload):
+    return httpx.Response(200, stream=Body(payload))
+
+
+def run_git(root: Path, *args: str) -> str:
+    return subprocess.check_output(["git", "-C", str(root), *args], text=True)
+
+
+@pytest.fixture
+def repo(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    run_git(root, "init", "-q")
+    (root / "src").mkdir()
+    (root / "src" / "app.py").write_text("value = 1")
+    (root / "src" / "tracked.env").write_text("fixture secret")
+    (root / "src" / "link").symlink_to("/etc/hosts")
+    (root / "test_old.py").write_text("assert 1\n")
+    run_git(root, "add", ".")
+    run_git(
+        root,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-qm",
+        "Initial",
+    )
+    (root / "src" / "app.py").write_text("value = 999\n")
+    (root / "src" / "untracked.py").write_text("untracked fixture\n")
+    return root
+
+
+def setup(tmp_path, repo=None):
+    settings = Settings.model_validate(
+        {
+            "max_active": 2,
+            "max_turns": 6,
+            "endpoints": {
+                "one": {
+                    "base_url": "https://one.invalid/v1",
+                    "key_env": "AGENTRELAY_TEST_ONE",
+                    "models": {"fixture": {}},
+                },
+                "two": {
+                    "base_url": "https://two.invalid/proxy/v1",
+                    "protocol": "anthropic",
+                    "key_env": "AGENTRELAY_TEST_TWO",
+                    "models": {"fixture": {}},
+                },
+            },
+            "workspaces": {
+                "code": {
+                    "path": str(repo),
+                    "endpoints": ["one"],
+                    "include": ["src/*", "test_old.py"],
+                    "exclude": ["*.env"],
+                    "writable": True,
+                }
+            }
+            if repo
+            else {},
+        }
+    )
+    return Relay(settings, Store(tmp_path / "state"))
+
+
+def completion(text, calls=None):
+    return response(
+        {
+            "choices": [
+                {
+                    "finish_reason": "tool_calls" if calls else "stop",
+                    "message": {"content": text, "tool_calls": calls or []},
+                }
+            ],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+        }
+    )
+
+
+def call(identifier, name, **arguments):
+    return {
+        "id": identifier,
+        "type": "function",
+        "function": {"name": name, "arguments": json.dumps(arguments)},
+    }
+
+
+def test_two_endpoints_run_concurrently_with_capacity_and_distinct_auth(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTRELAY_TEST_ONE", "fixture-openai")
+    monkeypatch.setenv("AGENTRELAY_TEST_TWO", "fixture-anthropic")
+    relay = setup(tmp_path)
+
+    async def case():
+        started = asyncio.Queue()
+        release = asyncio.Event()
+        dispatch_order = []
+
+        async def handler(request):
+            payload = json.loads(request.content)
+            dispatch_order.append(payload["messages"][-1]["content"])
+            if request.url.host == "one.invalid":
+                assert request.url.path == "/v1/chat/completions"
+                assert request.headers["authorization"] == "Bearer fixture-openai"
+                assert "x-api-key" not in request.headers
+                await started.put("one")
+                await release.wait()
+                return completion("first")
+            assert request.url.path == "/proxy/v1/messages"
+            assert request.headers["x-api-key"] == "fixture-anthropic"
+            assert "authorization" not in request.headers
+            await started.put("two")
+            await release.wait()
+            return response(
+                {
+                    "content": [{"type": "text", "text": "second"}],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 9, "output_tokens": 2, "cache_read_input_tokens": 3},
+                }
+            )
+
+        jobs = [
+            await relay.submit(JobRequest(task=text, mode="complete", endpoint=name))
+            for text, name in [("A", "one"), ("B", "one"), ("C", "two")]
+        ]
+        stop = asyncio.Event()
+        worker = asyncio.create_task(
+            Worker(relay, interval=0.01).run(
+                stop,
+                httpx.MockTransport(handler),
+            )
+        )
+        try:
+            active = {await asyncio.wait_for(started.get(), 2) for _ in range(2)}
+            assert active == {"one", "two"}
+            assert set(dispatch_order) == {"A", "C"}
+            assert relay.store.job(jobs[1].id).status == "queued"
+            release.set()
+            results = await asyncio.gather(*(relay.wait(job.id, 4) for job in jobs))
+            assert [job.result for job in results] == ["first", "first", "second"]
+            assert results[2].usage.input_tokens == 12
+            assert dispatch_order[-1] == "B"
+        finally:
+            stop.set()
+            await worker
+
+    asyncio.run(case())
+
+
+def test_workspace_proposal_is_commit_pinned_and_git_applicable(tmp_path, repo, monkeypatch):
+    monkeypatch.setenv("AGENTRELAY_TEST_ONE", "fixture")
+    relay = setup(tmp_path, repo)
+
+    async def case():
+        n = 0
+
+        async def handler(request):
+            nonlocal n
+            n += 1
+            body = json.loads(request.content)
+            if n == 1:
+                return completion(
+                    None,
+                    [
+                        call("ls", "list_files"),
+                        call("read", "read_file", path="src/app.py"),
+                        call("bad", "read_file", path="src/link"),
+                    ],
+                )
+            if n == 2:
+                outputs = [json.loads(message["content"]) for message in body["messages"][-3:]]
+                assert outputs[0]["paths"] == ["src/app.py", "test_old.py"]
+                assert outputs[1]["content"] == "value = 1"
+                assert "error" in outputs[2]
+                return completion(
+                    None,
+                    [
+                        call("edit", "write_file", path="src/app.py", content="value = 2\n"),
+                        call("new", "write_file", path="src/new.py", content="new = True\n"),
+                        call("delete", "delete_file", path="test_old.py"),
+                        call("escape", "write_file", path="src/../escape", content="blocked"),
+                    ],
+                )
+            assert "error" in json.loads(body["messages"][-1]["content"])
+            return completion("Proposed three changes.")
+
+        with pytest.raises(RelayError, match="no configured route"):
+            await relay.submit(JobRequest(task="Review", workspace="code", endpoint="two"))
+        job = await relay.submit(JobRequest(task="Change value", workspace="code", mode="propose"))
+        stop = asyncio.Event()
+        worker = asyncio.create_task(
+            Worker(relay, interval=0.01).run(
+                stop,
+                httpx.MockTransport(handler),
+            )
+        )
+        try:
+            job = await relay.wait(job.id, 4)
+            assert job.result == "Proposed three changes.", job.model_dump()
+            assert job.usage.requests == 3
+            assert job.changed_paths == ["src/app.py", "src/new.py", "test_old.py"]
+            assert (repo / "src" / "app.py").read_text() == "value = 999\n"
+            assert not (repo / "src" / "new.py").exists()
+            artifact = relay.store.get_patch(job.id)
+            assert artifact.commit == run_git(repo, "rev-parse", "HEAD").strip()
+            patch = tmp_path / "proposal.patch"
+            patch.write_text(artifact.patch)
+            clean = tmp_path / "review"
+            subprocess.run(["git", "clone", "-q", str(repo), str(clean)], check=True)
+            run_git(clean, "apply", "--check", "-p2", str(patch))
+            run_git(clean, "apply", "-p2", str(patch))
+            assert (clean / "src" / "app.py").read_text() == "value = 2\n"
+            assert (clean / "src" / "new.py").read_text() == "new = True\n"
+            assert not (clean / "test_old.py").exists()
+            snapshot = await Snapshot.open(
+                relay.settings.workspaces["code"], artifact.commit, False
+            )
+            with pytest.raises(RelayError, match="unavailable"):
+                await snapshot.invoke("write_file", {"path": "src/app.py", "content": ""})
+        finally:
+            stop.set()
+            await worker
+
+    asyncio.run(case())
+
+
+def test_submission_idempotency_cancel_and_recovery(tmp_path):
+    relay = setup(tmp_path)
+    request = JobRequest(task="Task", mode="complete", request_id="stable")
+    job = asyncio.run(relay.submit(request))
+    assert asyncio.run(relay.submit(request)).id == job.id
+    with pytest.raises(RelayError, match="different job"):
+        asyncio.run(relay.submit(request.model_copy(update={"task": "Changed"})))
+    other = asyncio.run(relay.submit(JobRequest(task="Other", mode="complete")))
+    assert relay.store.claim(job.id, "one", "fixture")
+    assert relay.store.cancel(job.id).cancel_requested
+    relay.store.finish(job.id, "succeeded", Usage(), result="late result")
+    cancelled = relay.store.job(job.id)
+    assert cancelled.status == "cancelled" and cancelled.result is None
+    assert relay.store.claim(other.id, "two", "fixture")
+    with relay.store.worker_lock(), pytest.raises(RelayError, match="already owns"):
+        with relay.store.worker_lock():
+            pytest.fail("acquired two worker locks")
+    relay.store.recover_running()
+    assert relay.store.job(other.id).status == "interrupted"
+    first_page = relay.store.jobs(1, None, None)
+    assert first_page.jobs[0].id == other.id
+    assert relay.store.jobs(1, first_page.next_before, None).jobs[0].id == job.id
+
+
+def test_mcp_stdio_structured_tool_round_trip(tmp_path):
+    config = tmp_path / "agentrelay.toml"
+    config.write_text("""
+[endpoints.local]
+base_url = "http://127.0.0.1:8080/v1"
+[endpoints.local.models.fixture]
+""")
+
+    async def case():
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "agentrelay.cli", "--config", str(config), "mcp"],
+        )
+        async with stdio_client(params) as (read, write), ClientSession(read, write) as mcp:
+            await mcp.initialize()
+            tools = {tool.name: tool for tool in (await mcp.list_tools()).tools}
+            assert tools["run_agent"].outputSchema is not None
+            assert tools["job_status"].annotations.readOnlyHint
+            route_list = await mcp.call_tool("list_models", {})
+            assert not route_list.isError
+            assert route_list.structuredContent["result"][0]["model"] == "fixture"
+            result = await mcp.call_tool("local_complete", {"task": "Test", "request_id": "mcp-1"})
+            assert not result.isError, result.content
+            job_id = result.structuredContent["id"]
+            assert result.structuredContent["status"] == "queued"
+            status = await mcp.call_tool("job_status", {"job_id": job_id})
+            assert not status.isError
+            assert status.structuredContent["id"] == job_id
+            cancelled = await mcp.call_tool("cancel_job", {"job_id": job_id})
+            assert cancelled.structuredContent["status"] == "cancelled"
+            invalid = await mcp.call_tool("job_status", {"job_id": "bad"})
+            assert invalid.isError
+
+    asyncio.run(case())
+
+
+def test_shared_pool_and_running_cancellation(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTRELAY_TEST_ONE", "fixture")
+    monkeypatch.setenv("AGENTRELAY_TEST_TWO", "fixture")
+    base = setup(tmp_path)
+    data = base.settings.model_dump()
+    data["pools"] = {"shared": {"capacity": 1}}
+    for config in data["endpoints"].values():
+        config["pool"] = "shared"
+    relay = Relay(Settings.model_validate(data), base.store)
+
+    async def case():
+        started = asyncio.Queue()
+
+        async def handler(request):
+            await started.put(request.url.host)
+            if request.url.host == "one.invalid":
+                await asyncio.Future()
+            return response(
+                {
+                    "content": [{"type": "text", "text": "B finished"}],
+                    "stop_reason": "end_turn",
+                }
+            )
+
+        a = await relay.submit(JobRequest(task="A", mode="complete", endpoint="one"))
+        b = await relay.submit(JobRequest(task="B", mode="complete", endpoint="two"))
+        stop = asyncio.Event()
+        worker = asyncio.create_task(
+            Worker(relay, interval=0.01).run(
+                stop,
+                httpx.MockTransport(handler),
+            )
+        )
+        try:
+            assert await asyncio.wait_for(started.get(), 2) == "one.invalid"
+            assert relay.store.job(b.id).status == "queued"
+            relay.store.cancel(a.id)
+            cancelled = await relay.wait(a.id, 2)
+            assert cancelled.status == "cancelled"
+            assert await asyncio.wait_for(started.get(), 2) == "two.invalid"
+            assert (await relay.wait(b.id, 2)).result == "B finished"
+        finally:
+            stop.set()
+            await worker
+
+    asyncio.run(case())
+
+
+def test_anthropic_tool_results_and_ineligible_route(tmp_path, repo, monkeypatch):
+    monkeypatch.setenv("AGENTRELAY_TEST_TWO", "fixture")
+    base = setup(tmp_path, repo)
+    data = base.settings.model_dump()
+    data["workspaces"]["code"]["endpoints"] = ["two"]
+    relay = Relay(Settings.model_validate(data), base.store)
+
+    async def case():
+        async def handler(request):
+            body = json.loads(request.content)
+            assert request.headers["anthropic-version"] == "2023-06-01"
+            assert {tool["name"] for tool in body["tools"]} == {"list_files", "read_file"}
+            if len(body["messages"]) == 1:
+                return response(
+                    {
+                        "stop_reason": "tool_use",
+                        "content": [
+                            {"type": "text", "text": "Reading the committed file."},
+                            {
+                                "type": "tool_use",
+                                "id": "toolu_fixture",
+                                "name": "read_file",
+                                "input": {"path": "src/app.py"},
+                            },
+                        ],
+                    }
+                )
+            result = body["messages"][-1]["content"][0]
+            assert result["type"] == "tool_result"
+            assert result["tool_use_id"] == "toolu_fixture" and not result["is_error"]
+            assert json.loads(result["content"])["content"] == "value = 1"
+            return response(
+                {
+                    "content": [{"type": "text", "text": "Committed value is 1."}],
+                    "stop_reason": "end_turn",
+                }
+            )
+
+        job = await relay.submit(JobRequest(task="What is value?", workspace="code"))
+        stop = asyncio.Event()
+        worker = asyncio.create_task(
+            Worker(relay, interval=0.01).run(
+                stop,
+                httpx.MockTransport(handler),
+            )
+        )
+        try:
+            job = await relay.wait(job.id, 3)
+            assert job.result == "Committed value is 1." and job.endpoint == "two"
+        finally:
+            stop.set()
+            await worker
+
+    asyncio.run(case())
+
+
+def test_provider_failure_has_no_replay_and_new_work_uses_another_route(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTRELAY_TEST_ONE", "fixture")
+    monkeypatch.setenv("AGENTRELAY_TEST_TWO", "fixture")
+    relay = setup(tmp_path)
+
+    async def case():
+        destinations = []
+
+        async def handler(request):
+            destinations.append(request.url.host)
+            if request.url.host == "one.invalid":
+                return httpx.Response(503, text="private diagnostic")
+            return response(
+                {
+                    "content": [{"type": "text", "text": "Other route"}],
+                    "stop_reason": "end_turn",
+                }
+            )
+
+        stop = asyncio.Event()
+        worker = asyncio.create_task(
+            Worker(relay, interval=0.01).run(
+                stop,
+                httpx.MockTransport(handler),
+            )
+        )
+        try:
+            first = await relay.submit(JobRequest(task="Start work", mode="complete"))
+            failed = await relay.wait(first.id, 3)
+            assert failed.status == "failed"
+            assert "HTTP 503" in failed.error and "private diagnostic" not in failed.error
+            second = await relay.submit(JobRequest(task="New work", mode="complete"))
+            done = await relay.wait(second.id, 3)
+            assert done.result == "Other route"
+            assert destinations == ["one.invalid", "two.invalid"]
+        finally:
+            stop.set()
+            await worker
+
+    asyncio.run(case())

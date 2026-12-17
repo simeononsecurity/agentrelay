@@ -1,0 +1,265 @@
+import fcntl
+import json
+import os
+import sqlite3
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from uuid import uuid4
+
+from .domain import JobDetail, JobRequest, JobsPage, JobSummary, Patch, RelayError, Status, Usage
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY,
+    request_id TEXT UNIQUE,
+    request TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    workspace TEXT,
+    status TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    commit_sha TEXT,
+    endpoint TEXT,
+    model TEXT,
+    submitted_at REAL NOT NULL,
+    started_at REAL,
+    finished_at REAL,
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    result TEXT,
+    error TEXT,
+    usage TEXT NOT NULL DEFAULT '{}',
+    changed_paths TEXT NOT NULL DEFAULT '[]',
+    patch TEXT
+);
+CREATE INDEX IF NOT EXISTS job_queue ON jobs(status, submitted_at, id);
+CREATE INDEX IF NOT EXISTS job_recent ON jobs(submitted_at, id);
+"""
+
+SUMMARY_SQL = """
+id, status, mode, workspace, endpoint, model, commit_sha AS "commit",
+submitted_at, started_at, finished_at, cancel_requested, patch IS NOT NULL AS has_patch
+"""
+
+
+class Store:
+    def __init__(self, state_dir: Path):
+        state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if state_dir.stat().st_uid != os.getuid() or state_dir.stat().st_mode & 0o077:
+            raise RelayError("state_dir must be owned by this user with permissions 0700")
+        self.directory = state_dir
+        self.path = state_dir / "jobs.sqlite3"
+        with self.connect() as conn:
+            conn.execute("PRAGMA journal_mode = WAL")
+            if conn.execute("PRAGMA user_version").fetchone()[0] not in {0, 1}:
+                raise RelayError("job database schema is newer than this version of AgentRelay")
+            conn.executescript(f"BEGIN IMMEDIATE; {SCHEMA} PRAGMA user_version = 1; COMMIT;")
+
+    @contextmanager
+    def connect(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(self.path, timeout=2, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    @contextmanager
+    def worker_lock(self) -> Iterator[None]:
+        with (self.directory / "worker.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RelayError("a worker already owns this state_dir") from None
+            yield
+
+    def _existing(self, conn: sqlite3.Connection, request: JobRequest) -> str | None:
+        if request.request_id is None:
+            return None
+        row = conn.execute(
+            "SELECT id, request FROM jobs WHERE request_id = ?", (request.request_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        if row["request"] != request.model_dump_json():
+            raise RelayError("request_id already belongs to a different job")
+        return row["id"]
+
+    def existing(self, request: JobRequest) -> str | None:
+        with self.connect() as conn:
+            return self._existing(conn, request)
+
+    def submit(self, request: JobRequest, fingerprint: str, commit: str | None, limit: int) -> str:
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = self._existing(conn, request)
+            if existing is not None:
+                return existing
+            if (
+                conn.execute("SELECT COUNT(*) FROM jobs WHERE status = 'queued'").fetchone()[0]
+                >= limit
+            ):
+                raise RelayError("job queue is full; wait for jobs to start or cancel queued work")
+            job_id = uuid4().hex
+            conn.execute(
+                "INSERT INTO jobs(id, request_id, request, mode, workspace, status, "
+                "fingerprint, commit_sha, submitted_at) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?)",
+                (
+                    job_id,
+                    request.request_id,
+                    request.model_dump_json(),
+                    request.mode,
+                    request.workspace,
+                    fingerprint,
+                    commit,
+                    time.time(),
+                ),
+            )
+            conn.commit()
+        return job_id
+
+    def job(self, job_id: str) -> JobDetail:
+        with self.connect() as conn:
+            row = conn.execute(
+                f"SELECT {SUMMARY_SQL}, request, result, error, usage, changed_paths "
+                "FROM jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+        if row is None:
+            raise RelayError("unknown job ID")
+        values = dict(row)
+        request = JobRequest.model_validate_json(values.pop("request"))
+        values["usage"] = Usage.model_validate_json(values["usage"])
+        values["changed_paths"] = json.loads(values["changed_paths"])
+        return JobDetail(
+            **values,
+            requested_endpoint=request.endpoint,
+            requested_model=request.model,
+        )
+
+    def jobs(self, limit: int, before: str | None, status: Status | None) -> JobsPage:
+        with self.connect() as conn:
+            cursor = None
+            if before is not None:
+                cursor = conn.execute(
+                    "SELECT submitted_at, id FROM jobs WHERE id = ?", (before,)
+                ).fetchone()
+                if cursor is None:
+                    raise RelayError("unknown pagination cursor")
+            predicates, params = [], []
+            if cursor is not None:
+                predicates.append("(submitted_at, id) < (?, ?)")
+                params.extend(cursor)
+            if status is not None:
+                predicates.append("status = ?")
+                params.append(status)
+            where = " WHERE " + " AND ".join(predicates) if predicates else ""
+            rows = conn.execute(
+                f"SELECT {SUMMARY_SQL} FROM jobs{where} "
+                "ORDER BY submitted_at DESC, id DESC LIMIT ?",
+                (*params, limit + 1),
+            ).fetchall()
+        return JobsPage(
+            jobs=[JobSummary.model_validate(dict(row)) for row in rows[:limit]],
+            next_before=rows[limit - 1]["id"] if len(rows) > limit else None,
+        )
+
+    def get_patch(self, job_id: str) -> Patch:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT commit_sha, patch FROM jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+        if row is None:
+            raise RelayError("unknown job ID")
+        if row["patch"] is None:
+            raise RelayError("job has no patch; check its status and result")
+        return Patch(id=job_id, commit=row["commit_sha"], patch=row["patch"])
+
+    def pending(self) -> list[sqlite3.Row]:
+        with self.connect() as conn:
+            return conn.execute(
+                "SELECT id, request, fingerprint, commit_sha FROM jobs WHERE status = 'queued' "
+                "ORDER BY submitted_at, id"
+            ).fetchall()
+
+    def claim(self, job_id: str, endpoint: str, model: str) -> bool:
+        with self.connect() as conn:
+            change = conn.execute(
+                "UPDATE jobs SET status = 'running', endpoint = ?, model = ?, started_at = ? "
+                "WHERE id = ? AND status = 'queued'",
+                (endpoint, model, time.time(), job_id),
+            )
+            return change.rowcount == 1
+
+    def cancel(self, job_id: str) -> JobDetail:
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE jobs SET cancel_requested = 1, "
+                "status = CASE WHEN status = 'queued' THEN 'cancelled' ELSE status END, "
+                "finished_at = CASE WHEN status = 'queued' THEN ? ELSE finished_at END "
+                "WHERE id = ? AND status IN ('queued', 'running')",
+                (time.time(), job_id),
+            )
+        return self.job(job_id)
+
+    def cancellation_ids(self) -> set[str]:
+        with self.connect() as conn:
+            return {
+                row[0]
+                for row in conn.execute(
+                    "SELECT id FROM jobs WHERE status = 'running' AND cancel_requested = 1"
+                )
+            }
+
+    def recover_running(self) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE jobs SET status = CASE WHEN cancel_requested THEN 'cancelled' "
+                "ELSE 'interrupted' END, finished_at = ?, "
+                "error = CASE WHEN cancel_requested THEN NULL "
+                "ELSE 'worker stopped before finishing' END "
+                "WHERE status = 'running'",
+                (time.time(),),
+            )
+
+    def reject(self, job_id: str, message: str) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE jobs SET status = 'failed', error = ?, finished_at = ? "
+                "WHERE id = ? AND status = 'queued'",
+                (message, time.time(), job_id),
+            )
+
+    def finish(
+        self,
+        job_id: str,
+        status: Status,
+        usage: Usage,
+        *,
+        result: str | None = None,
+        error: str | None = None,
+        patch: str | None = None,
+        paths: list[str] | None = None,
+    ) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                UPDATE jobs SET finished_at = ?, usage = ?,
+                    status = CASE WHEN cancel_requested THEN 'cancelled' ELSE ? END,
+                    result = CASE WHEN cancel_requested THEN NULL ELSE ? END,
+                    error = CASE WHEN cancel_requested THEN NULL ELSE ? END,
+                    patch = CASE WHEN cancel_requested THEN NULL ELSE ? END,
+                    changed_paths = CASE WHEN cancel_requested THEN '[]' ELSE ? END
+                WHERE id = ? AND status = 'running'
+                """,
+                (
+                    time.time(),
+                    usage.model_dump_json(),
+                    status,
+                    result,
+                    error,
+                    patch,
+                    json.dumps(paths or []),
+                    job_id,
+                ),
+            )

@@ -1,0 +1,106 @@
+import asyncio
+import time
+from dataclasses import dataclass
+
+import httpx
+
+from .config import Endpoint, ModelConfig, Settings
+from .domain import JobDetail, JobRequest, ProbeInfo, RelayError, RouteInfo, WorkspaceInfo
+from .providers import Provider
+from .store import Store
+from .workspace import current_commit
+
+TERMINAL_STATES = {"succeeded", "failed", "cancelled", "interrupted"}
+
+
+@dataclass(frozen=True)
+class Route:
+    endpoint: str
+    model: str
+    config: Endpoint
+    model_config: ModelConfig
+
+
+class Relay:
+    def __init__(self, settings: Settings, store: Store):
+        self.settings = settings
+        self.store = store
+        self.fingerprint = settings.fingerprint()
+
+    def routes(self, request: JobRequest) -> list[Route]:
+        allowed = self.settings.endpoints.keys()
+        if request.workspace:
+            workspace = self.settings.workspaces.get(request.workspace)
+            if workspace is None:
+                raise RelayError("unknown workspace; use list_workspaces")
+            if request.mode == "propose" and not workspace.writable:
+                raise RelayError("workspace is configured for inspection only")
+            allowed = self.settings.endpoints.keys() & set(workspace.endpoints)
+        return [
+            Route(name, model, config, model_config)
+            for name, config in sorted(self.settings.endpoints.items())
+            if name in allowed and (request.endpoint is None or name == request.endpoint)
+            for model, model_config in sorted(config.models.items())
+            if (request.model is None or model == request.model)
+            and (request.mode == "complete" or model_config.tools)
+        ]
+
+    def model_catalog(self) -> list[RouteInfo]:
+        return [
+            RouteInfo(
+                endpoint=name,
+                model=model,
+                protocol=config.protocol,
+                capacity=config.capacity,
+                priority=config.priority,
+                pool=config.pool,
+                pool_capacity=self.settings.pools[config.pool].capacity if config.pool else None,
+                context_tokens=model_config.context_tokens,
+                tools=model_config.tools,
+                credential_ready=config.key_env is None or bool(config.key()),
+            )
+            for name, config in sorted(self.settings.endpoints.items())
+            for model, model_config in sorted(config.models.items())
+        ]
+
+    def workspaces(self) -> list[WorkspaceInfo]:
+        return [
+            WorkspaceInfo(name=name, endpoints=workspace.endpoints, writable=workspace.writable)
+            for name, workspace in sorted(self.settings.workspaces.items())
+        ]
+
+    async def probe(self, endpoint: str | None = None) -> list[ProbeInfo]:
+        configs = self.settings.endpoints
+        if endpoint is not None:
+            if endpoint not in configs:
+                raise RelayError("unknown endpoint; use list_models")
+            configs = {endpoint: configs[endpoint]}
+
+        async def probe_one(name: str, config: Endpoint) -> ProbeInfo:
+            async with httpx.AsyncClient(trust_env=False) as client:
+                return await Provider(client, config).models(name)
+
+        return await asyncio.gather(
+            *(probe_one(name, cfg) for name, cfg in sorted(configs.items()))
+        )
+
+    async def submit(self, request: JobRequest) -> JobDetail:
+        existing = self.store.existing(request)
+        if existing is not None:
+            return self.store.job(existing)
+        if not self.routes(request):
+            raise RelayError("no configured route matches; check model, endpoint and workspace")
+        commit = None
+        if request.workspace:
+            commit = await current_commit(self.settings.workspaces[request.workspace])
+        job_id = self.store.submit(request, self.fingerprint, commit, self.settings.max_queue)
+        return self.store.job(job_id)
+
+    async def wait(self, job_id: str, timeout_s: float) -> JobDetail:
+        deadline = time.monotonic() + timeout_s
+        while True:
+            job = self.store.job(job_id)
+            remaining = deadline - time.monotonic()
+            if job.status in TERMINAL_STATES or remaining <= 0:
+                return job
+            await asyncio.sleep(min(0.25, remaining))

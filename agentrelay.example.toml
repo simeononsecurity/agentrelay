@@ -1,0 +1,42 @@
+state_dir = ".agentrelay"
+max_active = 4
+max_queue = 100
+max_turns = 12
+max_runtime_s = 600
+cooldown_s = 10
+
+# Use the API root, including /v1. Replace example model IDs with served IDs.
+[endpoints.local]
+base_url = "http://127.0.0.1:8080/v1"
+protocol = "openai"
+capacity = 2
+priority = 10
+
+[endpoints.local.models."local-coder"]
+context_tokens = 65536
+
+[endpoints.alternate]
+base_url = "http://127.0.0.1:8000/v1"
+protocol = "anthropic"
+capacity = 1
+priority = 20
+
+[endpoints.alternate.models."alternate-coder"]
+context_tokens = 32768
+
+# For HTTPS endpoints with authentication, set key_env = "PROVIDER_API_KEY"
+# in the endpoint table and supply the variable to the worker.
+#
+# For two aliases on one GPU, assign the same pool to each endpoint and add:
+#
+# [pools.gpu]
+# capacity = 1
+#
+# Enable a repository after checking its paths and approved endpoints.
+#
+# [workspaces.demo]
+# path = "./demo"
+# endpoints = ["local"]
+# include = ["src/*", "tests/*", "README.md", "pyproject.toml"]
+# exclude = ["*.env", "*.pem", "*.key", "*/secrets/*", "*/credentials/*"]
+# writable = true

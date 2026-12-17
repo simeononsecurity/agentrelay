@@ -1,0 +1,27 @@
+[project]
+name = "agentrelay"
+version = "0.1.0"
+description = "Local-first MCP delegation across multiple model endpoints"
+readme = "README.md"
+requires-python = ">=3.12,<3.16"
+dependencies = ["httpx>=0.28.1,<0.29", "mcp>=1.30,<2", "pydantic>=2.12,<3"]
+
+[project.scripts]
+agentrelay = "agentrelay.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8.4,<10", "ruff>=0.14,<1"]
+
+[build-system]
+requires = ["hatchling>=1.28,<2"]
+build-backend = "hatchling.build"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

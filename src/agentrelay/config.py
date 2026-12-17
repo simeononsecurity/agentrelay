@@ -1,0 +1,130 @@
+import hashlib
+import json
+import os
+import tomllib
+from pathlib import Path
+from typing import Annotated, Literal
+from urllib.parse import urlsplit
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+Name = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_-]{0,62}$")]
+ModelId = Annotated[str, Field(min_length=1, max_length=160)]
+EnvName = Annotated[str, Field(pattern=r"^[A-Z_][A-Z0-9_]*$")]
+
+
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class ModelConfig(StrictModel):
+    context_tokens: int | None = Field(default=None, ge=2048, le=10_000_000)
+    tools: bool = True
+
+
+class Endpoint(StrictModel):
+    base_url: str = Field(max_length=2048)
+    protocol: Literal["openai", "anthropic"] = "openai"
+    key_env: EnvName | None = None
+    allow_insecure_http: bool = False
+    capacity: int = Field(default=1, ge=1, le=32)
+    pool: Name | None = None
+    priority: int = Field(default=100, ge=0, le=1000)
+    timeout_s: float = Field(default=60, gt=0, le=600)
+    max_output_tokens: int = Field(default=2048, ge=128, le=32768)
+    max_request_bytes: int = Field(default=100_000, ge=8192, le=1_000_000)
+    openai_token_field: Literal["max_tokens", "max_completion_tokens"] = "max_tokens"
+    models: dict[ModelId, ModelConfig] = Field(min_length=1, max_length=100)
+
+    @model_validator(mode="after")
+    def check_url(self) -> "Endpoint":
+        url = urlsplit(self.base_url)
+        if (
+            url.scheme not in {"http", "https"}
+            or not url.hostname
+            or url.username
+            or url.password
+            or "@" in url.netloc
+            or url.query
+            or url.fragment
+            or any(ord(char) <= 32 for char in self.base_url)
+        ):
+            raise ValueError("base_url must be HTTP(S), without userinfo, query or fragment")
+        _ = url.port
+        if (
+            url.scheme == "http"
+            and url.hostname not in {"localhost", "127.0.0.1", "::1"}
+            and not self.allow_insecure_http
+        ):
+            raise ValueError("HTTP outside loopback requires allow_insecure_http = true")
+        return self
+
+    def key(self) -> str | None:
+        return os.environ.get(self.key_env) if self.key_env else None
+
+
+class Workspace(StrictModel):
+    path: str
+    endpoints: list[Name] = Field(min_length=1, max_length=32)
+    include: list[str] = Field(min_length=1, max_length=64)
+    exclude: list[str] = Field(default_factory=list, max_length=64)
+    writable: bool = False
+    max_files: int = Field(default=500, ge=1, le=5000)
+    max_file_bytes: int = Field(default=65_536, ge=1024, le=262_144)
+
+    @model_validator(mode="after")
+    def check_patterns(self) -> "Workspace":
+        for pattern in self.include + self.exclude:
+            if (
+                not pattern
+                or len(pattern) > 160
+                or pattern.startswith("/")
+                or "\\" in pattern
+                or ".." in pattern.split("/")
+            ):
+                raise ValueError("workspace patterns must be relative globs")
+        return self
+
+
+class Pool(StrictModel):
+    capacity: int = Field(ge=1, le=64)
+
+
+class Settings(StrictModel):
+    state_dir: str = ".agentrelay"
+    max_active: int = Field(default=8, ge=1, le=64)
+    max_queue: int = Field(default=100, ge=1, le=1000)
+    max_turns: int = Field(default=12, ge=1, le=40)
+    max_runtime_s: float = Field(default=600, gt=0, le=3600)
+    cooldown_s: float = Field(default=10, ge=0, le=300)
+    endpoints: dict[Name, Endpoint] = Field(min_length=1, max_length=32)
+    pools: dict[Name, Pool] = Field(default_factory=dict, max_length=32)
+    workspaces: dict[Name, Workspace] = Field(default_factory=dict, max_length=64)
+
+    @model_validator(mode="after")
+    def check_links(self) -> "Settings":
+        for name, endpoint in self.endpoints.items():
+            if endpoint.pool is not None and endpoint.pool not in self.pools:
+                raise ValueError(f"endpoint {name} has an unknown pool")
+        for name, workspace in self.workspaces.items():
+            missing = set(workspace.endpoints) - self.endpoints.keys()
+            if missing:
+                raise ValueError(
+                    f"workspace {name} has unknown endpoints: {', '.join(sorted(missing))}"
+                )
+        return self
+
+    def fingerprint(self) -> str:
+        # Order is immaterial because route tie-breaks are explicit.
+        canonical = json.dumps(self.model_dump(exclude={"state_dir"}), sort_keys=True)
+        return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def load_settings(path: Path) -> Settings:
+    path = path.resolve(strict=True)
+    with path.open("rb") as stream:
+        settings = Settings.model_validate(tomllib.load(stream))
+    settings.state_dir = str((path.parent / Path(settings.state_dir).expanduser()).resolve())
+    for workspace in settings.workspaces.values():
+        workspace.path = str((path.parent / Path(workspace.path).expanduser()).resolve())
+    return settings

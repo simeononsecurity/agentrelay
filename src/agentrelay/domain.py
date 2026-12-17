@@ -1,0 +1,106 @@
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from .config import ModelId, Name, StrictModel
+
+Mode = Literal["inspect", "propose", "complete"]
+Status = Literal["queued", "running", "succeeded", "failed", "cancelled", "interrupted"]
+JobId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
+RequestId = Annotated[str, Field(pattern=r"^[A-Za-z0-9._:-]{1,128}$")]
+Task = Annotated[str, Field(min_length=1, max_length=16_000)]
+
+
+class RelayError(RuntimeError):
+    """An actionable failure safe to display to a local MCP client."""
+
+
+class JobRequest(StrictModel):
+    task: Task
+    mode: Mode = "inspect"
+    workspace: Name | None = None
+    endpoint: Name | None = None
+    model: ModelId | None = None
+    request_id: RequestId | None = None
+
+    @field_validator("task")
+    @classmethod
+    def check_task(cls, value: str) -> str:
+        if not value.strip() or any(0xD800 <= ord(char) <= 0xDFFF for char in value):
+            raise ValueError("task must contain valid, nonblank Unicode text")
+        return value
+
+    @model_validator(mode="after")
+    def check_workspace(self) -> "JobRequest":
+        if (self.workspace is None) != (self.mode == "complete"):
+            raise ValueError("inspect and propose require a workspace; complete uses no workspace")
+        return self
+
+
+class Usage(BaseModel):
+    input_tokens: int | None = Field(default=None, ge=0)
+    output_tokens: int | None = Field(default=None, ge=0)
+    requests: int = 0
+
+
+class JobSummary(BaseModel):
+    id: JobId
+    status: Status
+    mode: Mode
+    workspace: Name | None = None
+    endpoint: Name | None = None
+    model: ModelId | None = None
+    commit: str | None = None
+    submitted_at: float
+    started_at: float | None = None
+    finished_at: float | None = None
+    cancel_requested: bool = False
+    has_patch: bool = False
+
+
+class JobDetail(JobSummary):
+    requested_endpoint: Name | None = None
+    requested_model: ModelId | None = None
+    result: str | None = None
+    error: str | None = None
+    usage: Usage = Field(default_factory=Usage)
+    changed_paths: list[str] = Field(default_factory=list)
+
+
+class JobsPage(BaseModel):
+    jobs: list[JobSummary]
+    next_before: JobId | None = None
+
+
+class Patch(BaseModel):
+    id: JobId
+    commit: str
+    patch: str
+
+
+class RouteInfo(BaseModel):
+    endpoint: Name
+    model: ModelId
+    protocol: Literal["openai", "anthropic"]
+    capacity: int
+    priority: int
+    pool: Name | None
+    pool_capacity: int | None
+    context_tokens: int | None
+    tools: bool
+    credential_ready: bool
+
+
+class WorkspaceInfo(BaseModel):
+    name: Name
+    endpoints: list[Name]
+    writable: bool
+
+
+class ProbeInfo(BaseModel):
+    endpoint: Name
+    reachable: bool
+    served_models: list[str] = Field(default_factory=list)
+    missing_models: list[str] = Field(default_factory=list)
+    latency_ms: int
+    error: str | None = None
