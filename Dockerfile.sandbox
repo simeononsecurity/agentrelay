@@ -1,0 +1,5 @@
+FROM ghcr.io/anomalyco/opencode:2.0.24@sha256:9500f3474188a4b89e165c65fada370dbde5e038cc3b751ed5dcbd27d7620315
+
+RUN apk add --no-cache python3 \
+    && ln -s /usr/bin/python3 /usr/local/bin/python \
+    && opencode --version

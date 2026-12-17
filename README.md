@@ -70,11 +70,11 @@ git apply --check -p2 /absolute/path/to/proposal.patch
 git apply -p2 /absolute/path/to/proposal.patch
 ```
 
-Run the repository's tests after reviewing the proposal. Job status reports provider usage when supplied. A successful job means the model returned a final result within its limits.
+Use the optional [sandboxed OpenCode runner](docs/opencode.md) to run configured checks in Docker and attach their results to proposals. Review the patch and its check evidence. Job status reports provider usage when supplied. A successful job means the model returned a final result within its limits.
 
 ## Data and scope
 
-Each coding job reads committed text at the HEAD captured on submission. Limit `include` and `exclude` to paths fit for the configured model providers. Patterns match against repository-relative paths, with `*` matching across directory separators. The runner omits untracked files, symlinks, submodules, binaries, and paths outside scope. It lets models list and read files and, in proposal mode, stage text edits in memory. Shell access, repo writes, test commands, and publication require a human or a separately approved execution environment.
+Each coding job reads committed text at the HEAD captured on submission. Limit `include` and `exclude` to paths fit for the configured model providers. Patterns match against repository-relative paths, with `*` matching across directory separators. The built-in runner omits untracked files, symlinks, submodules, binaries, and paths outside scope. It lets models list and read files and, in proposal mode, stage text edits in memory. The optional OpenCode runner works on a disposable snapshot and runs configured verification commands in a separate container.
 
 Job state and artifacts live in a user-owned local directory with mode `0700`. The database retains task text, results and patches. Use a local disk and treat its backups as source data. Provider keys come from environment variables. A worker sends a key only to its configured API root using the selected protocol. TLS is required outside loopback unless the operator explicitly allows HTTP. MCP uses local stdio within one trust boundary.
 

@@ -1,6 +1,8 @@
 import asyncio
 import json
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -43,18 +45,24 @@ class Provider:
         self.client = client
         self.endpoint = endpoint
 
-    async def request(
+    @asynccontextmanager
+    async def stream(
         self,
         method: str,
         path: str,
         body: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
+        *,
+        events: bool = False,
+    ) -> AsyncIterator[httpx.Response]:
         key = self.endpoint.key()
         if self.endpoint.key_env and not key:
             raise ProviderError("endpoint credential is missing from the worker environment")
         if key and not all(33 <= ord(char) <= 126 for char in key):
             raise ProviderError("endpoint credential contains invalid header characters")
-        headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
+        headers = {
+            "Accept": "text/event-stream, application/json" if events else "application/json",
+            "Accept-Encoding": "identity",
+        }
         if self.endpoint.protocol == "anthropic":
             headers["anthropic-version"] = "2023-06-01"
             if key:
@@ -89,13 +97,22 @@ class Provider:
                     )
                 if response.headers.get("content-encoding", "identity").lower() != "identity":
                     raise ProviderError("endpoint returned an unsupported content encoding")
-                data = bytearray()
-                async for chunk in response.aiter_raw():
-                    if len(data) + len(chunk) > MAX_RESPONSE_BYTES:
-                        raise ProviderError("endpoint response exceeded the size limit")
-                    data.extend(chunk)
+                yield response
         except (httpx.RequestError, TimeoutError):
             raise ProviderError("endpoint request failed or timed out", cooldown=True) from None
+
+    async def request(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        data = bytearray()
+        async with self.stream(method, path, body) as response:
+            async for chunk in response.aiter_raw():
+                if len(data) + len(chunk) > MAX_RESPONSE_BYTES:
+                    raise ProviderError("endpoint response exceeded the size limit")
+                data.extend(chunk)
         try:
             payload = json.loads(data)
             if isinstance(payload, dict):

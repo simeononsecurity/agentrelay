@@ -10,8 +10,9 @@ from typing import Any
 import httpx
 from pydantic import ValidationError
 
-from .domain import JobRequest, RelayError, Usage
+from .domain import CheckResult, JobRequest, RelayError, Usage
 from .providers import Provider, ProviderError, ToolCall
+from .sandbox import run_opencode
 from .service import Relay, Route
 from .workspace import Snapshot
 
@@ -84,7 +85,8 @@ class Worker:
                 finally:
                     tasks = [entry.task for entry in self.running.values()]
                     for task in tasks:
-                        task.cancel()
+                        if not task.cancelling():
+                            task.cancel()
                     await asyncio.gather(*tasks, return_exceptions=True)
                     self.store.recover_running()
 
@@ -95,7 +97,9 @@ class Worker:
                 if not entry.task.cancelled():
                     entry.task.result()
         for job_id in self.store.cancellation_ids() & self.running.keys():
-            self.running[job_id].task.cancel()
+            task = self.running[job_id].task
+            if not task.cancelling():
+                task.cancel()
         remaining = self.settings.max_active - len(self.running)
         if not remaining:
             return
@@ -171,10 +175,26 @@ class Worker:
                 if request.workspace is not None and commit is not None:
                     workspace = self.settings.workspaces[request.workspace]
                     snapshot = await Snapshot.open(workspace, commit, request.mode == "propose")
-                result = await self.agent(
-                    request, route, Provider(client, route.config), snapshot, usage
-                )
-                patch = await snapshot.patch() if snapshot else None
+                provider = Provider(client, route.config)
+                checks: list[CheckResult] = []
+                if request.runner == "opencode":
+                    if snapshot is None or self.settings.sandbox is None:
+                        raise RelayError("OpenCode requires an approved sandbox and workspace")
+                    proposal = await run_opencode(
+                        self.settings.sandbox,
+                        snapshot,
+                        self.store.directory,
+                        request.task,
+                        route,
+                        provider,
+                        usage,
+                        self.settings.max_turns,
+                        self.settings.max_runtime_s,
+                    )
+                    result, patch, checks = proposal.text, proposal.patch, proposal.checks
+                else:
+                    result = await self.agent(request, route, provider, snapshot, usage)
+                    patch = await snapshot.patch() if snapshot else None
                 paths = sorted(snapshot.changes) if snapshot else []
         except asyncio.CancelledError:
             self.store.finish(job_id, "interrupted", usage, error="worker stopped before finishing")
@@ -189,7 +209,20 @@ class Worker:
             LOG.error("job %s internal failure (%s)", job_id, type(error).__name__)
             self.store.finish(job_id, "failed", usage, error="internal worker failure")
         else:
-            self.store.finish(job_id, "succeeded", usage, result=result, patch=patch, paths=paths)
+            failed_checks = [check.name for check in checks if check.outcome != "passed"]
+            error = (
+                "verification did not pass: " + ", ".join(failed_checks) if failed_checks else None
+            )
+            self.store.finish(
+                job_id,
+                "failed" if failed_checks else "succeeded",
+                usage,
+                result=result,
+                patch=patch,
+                paths=paths,
+                checks=checks,
+                error=error,
+            )
 
     async def agent(
         self,

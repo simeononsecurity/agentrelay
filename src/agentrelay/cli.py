@@ -32,6 +32,7 @@ def parse_args() -> argparse.Namespace:
     submit = commands.add_parser("submit", help="queue a task and print the job as JSON")
     submit.add_argument("task", help="task text, or - to read stdin")
     submit.add_argument("--workspace")
+    submit.add_argument("--runner", choices=["builtin", "opencode"], default="builtin")
     submit.add_argument("--mode", choices=["complete", "inspect", "propose"], default="inspect")
     submit.add_argument("--endpoint")
     submit.add_argument("--model")
@@ -93,6 +94,7 @@ def dispatch(relay: Relay, args: argparse.Namespace) -> int:
                 task=task,
                 mode=args.mode,
                 workspace=args.workspace,
+                runner=args.runner,
                 model=args.model,
                 endpoint=args.endpoint,
                 request_id=args.request_id,

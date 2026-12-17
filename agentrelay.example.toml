@@ -40,3 +40,17 @@ context_tokens = 32768
 # include = ["src/*", "tests/*", "README.md", "pyproject.toml"]
 # exclude = ["*.env", "*.pem", "*.key", "*/secrets/*", "*/credentials/*"]
 # writable = true
+#
+# Optional OpenCode runner. Build the image first, then enable "opencode = true"
+# in each workspace that permits it. Proposal mode requires a check.
+#
+# [sandbox]
+# image = "agentrelay-sandbox:2.0.24"
+# cpus = 2
+# memory_mb = 2048
+# pids = 128
+#
+# [[workspaces.demo.checks]]
+# name = "unit-tests"
+# argv = ["python", "-m", "unittest", "discover", "-s", "tests"]
+# timeout_s = 60

@@ -457,3 +457,120 @@ def test_provider_failure_has_no_replay_and_new_work_uses_another_route(tmp_path
             await worker
 
     asyncio.run(case())
+
+
+def test_opencode_policy_and_failed_check_evidence(tmp_path, repo, monkeypatch):
+    from agentrelay.domain import CheckResult
+    from agentrelay.sandbox import ContainerResult
+
+    monkeypatch.setenv("AGENTRELAY_TEST_ONE", "fixture")
+    relay = setup(tmp_path, repo)
+
+    async def case():
+        request = JobRequest(
+            task="Change value", workspace="code", mode="propose", runner="opencode"
+        )
+        with pytest.raises(RelayError, match="OpenCode runner is disabled"):
+            await relay.submit(request)
+        policy = relay.settings.model_dump()
+        policy["sandbox"] = {"image": "agentrelay-demo:local"}
+        policy["workspaces"]["code"]["opencode"] = True
+        configured = Relay(Settings.model_validate(policy), relay.store)
+        with pytest.raises(RelayError, match="at least one configured check"):
+            await configured.submit(request)
+        policy["workspaces"]["code"]["checks"] = [
+            {"name": "tests", "argv": ["python", "-m", "unittest"]},
+        ]
+        configured = Relay(Settings.model_validate(policy), relay.store)
+
+        async def agent(config, snapshot, directory, task, route, provider, usage, *limits):
+            await snapshot.invoke("write_file", {"path": "src/app.py", "content": "value = 2\n"})
+            usage.requests += 1
+            return ContainerResult(
+                "Agent summary",
+                [
+                    CheckResult(name="tests", outcome="failed", exit_code=1, output="Test failed"),
+                ],
+                await snapshot.patch(),
+            )
+
+        monkeypatch.setattr("agentrelay.worker.run_opencode", agent)
+        job = await configured.submit(request)
+        stop = asyncio.Event()
+        worker = asyncio.create_task(Worker(configured, interval=0.01).run(stop))
+        try:
+            result = await configured.wait(job.id, 4)
+            assert result.runner == "opencode"
+            assert result.status == "failed"
+            assert result.error == "verification did not pass: tests"
+            assert result.has_patch
+            assert result.checks[0].output == "Test failed"
+            patch = configured.store.get_patch(job.id)
+            assert patch.checks == result.checks
+            assert "+value = 2" in patch.patch
+        finally:
+            stop.set()
+            await worker
+
+    asyncio.run(case())
+
+
+def test_v1_store_migrates_running_and_idempotent_submissions(tmp_path):
+    import sqlite3
+
+    from agentrelay.store import SCHEMA
+
+    directory = tmp_path / "old-state"
+    directory.mkdir(mode=0o700)
+    request = JobRequest(task="Old task", mode="complete", request_id="stable")
+    conn = sqlite3.connect(directory / "jobs.sqlite3")
+    try:
+        conn.executescript(SCHEMA.replace("    checks TEXT NOT NULL DEFAULT '[]',", ""))
+        conn.execute("PRAGMA user_version=1")
+        conn.execute(
+            "INSERT INTO jobs(id, request_id, request, mode, status, submitted_at, fingerprint) "
+            "VALUES (?, ?, ?, 'complete', 'queued', 0, 'original')",
+            ("1" * 32, "stable", request.model_dump_json(exclude={"runner"})),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    store = Store(directory)
+    with store.connect() as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert store.existing(request) == "1" * 32
+    assert store.job("1" * 32).runner == "builtin"
+    assert store.job("1" * 32).checks == []
+    assert store.pending()[0]["fingerprint"] == "original"
+
+
+def test_sandbox_snapshot_filters_metadata_and_rejects_symlink_outputs(tmp_path, repo):
+    from agentrelay.sandbox_workspace import collect_changes, export_snapshot
+    from agentrelay.workspace import current_commit
+
+    (repo / "src" / "opencode.json").write_text('{"plugin": ["fixture"]}')
+    run_git(repo, "add", "src/opencode.json")
+    run_git(
+        repo,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-qm",
+        "Tracked plugin config",
+    )
+    relay = setup(tmp_path, repo)
+
+    async def case():
+        workspace = relay.settings.workspaces["code"]
+        snapshot = await Snapshot.open(workspace, await current_commit(workspace), True)
+        directory = tmp_path / "sandbox"
+        directory.mkdir()
+        original = await export_snapshot(snapshot, directory)
+        assert sorted(original) == ["src/app.py", "test_old.py"]
+        (directory / "src" / "escaped.py").symlink_to(repo / "src" / "tracked.env")
+        with pytest.raises(RelayError, match="unreadable or unsafe"):
+            await collect_changes(snapshot, directory, original)
+
+    asyncio.run(case())

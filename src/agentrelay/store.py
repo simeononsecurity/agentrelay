@@ -8,7 +8,17 @@ from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
-from .domain import JobDetail, JobRequest, JobsPage, JobSummary, Patch, RelayError, Status, Usage
+from .domain import (
+    CheckResult,
+    JobDetail,
+    JobRequest,
+    JobsPage,
+    JobSummary,
+    Patch,
+    RelayError,
+    Status,
+    Usage,
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -30,6 +40,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     error TEXT,
     usage TEXT NOT NULL DEFAULT '{}',
     changed_paths TEXT NOT NULL DEFAULT '[]',
+    checks TEXT NOT NULL DEFAULT '[]',
     patch TEXT
 );
 CREATE INDEX IF NOT EXISTS job_queue ON jobs(status, submitted_at, id);
@@ -49,11 +60,24 @@ class Store:
             raise RelayError("state_dir must be owned by this user with permissions 0700")
         self.directory = state_dir
         self.path = state_dir / "jobs.sqlite3"
-        with self.connect() as conn:
+        # SQLite's first WAL transition can fail immediately when two processes open a new DB.
+        with (state_dir / "schema.lock").open("a") as lock, self.connect() as conn:
+            fcntl.flock(lock, fcntl.LOCK_EX)
             conn.execute("PRAGMA journal_mode = WAL")
-            if conn.execute("PRAGMA user_version").fetchone()[0] not in {0, 1}:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version == 2:
+                return
+            conn.execute("BEGIN IMMEDIATE")
+            if version == 0:
+                for statement in SCHEMA.split(";"):
+                    if statement.strip():
+                        conn.execute(statement)
+            elif version == 1:
+                conn.execute("ALTER TABLE jobs ADD COLUMN checks TEXT NOT NULL DEFAULT '[]'")
+            else:
                 raise RelayError("job database schema is newer than this version of AgentRelay")
-            conn.executescript(f"BEGIN IMMEDIATE; {SCHEMA} PRAGMA user_version = 1; COMMIT;")
+            conn.execute("PRAGMA user_version = 2")
+            conn.commit()
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
@@ -81,7 +105,7 @@ class Store:
         ).fetchone()
         if row is None:
             return None
-        if row["request"] != request.model_dump_json():
+        if JobRequest.model_validate_json(row["request"]) != request:
             raise RelayError("request_id already belongs to a different job")
         return row["id"]
 
@@ -121,7 +145,7 @@ class Store:
     def job(self, job_id: str) -> JobDetail:
         with self.connect() as conn:
             row = conn.execute(
-                f"SELECT {SUMMARY_SQL}, request, result, error, usage, changed_paths "
+                f"SELECT {SUMMARY_SQL}, request, result, error, usage, changed_paths, checks "
                 "FROM jobs WHERE id = ?",
                 (job_id,),
             ).fetchone()
@@ -131,8 +155,10 @@ class Store:
         request = JobRequest.model_validate_json(values.pop("request"))
         values["usage"] = Usage.model_validate_json(values["usage"])
         values["changed_paths"] = json.loads(values["changed_paths"])
+        values["checks"] = json.loads(values["checks"])
         return JobDetail(
             **values,
+            runner=request.runner,
             requested_endpoint=request.endpoint,
             requested_model=request.model,
         )
@@ -167,13 +193,18 @@ class Store:
     def get_patch(self, job_id: str) -> Patch:
         with self.connect() as conn:
             row = conn.execute(
-                "SELECT commit_sha, patch FROM jobs WHERE id = ?", (job_id,)
+                "SELECT commit_sha, patch, checks FROM jobs WHERE id = ?", (job_id,)
             ).fetchone()
         if row is None:
             raise RelayError("unknown job ID")
         if row["patch"] is None:
             raise RelayError("job has no patch; check its status and result")
-        return Patch(id=job_id, commit=row["commit_sha"], patch=row["patch"])
+        return Patch(
+            id=job_id,
+            commit=row["commit_sha"],
+            patch=row["patch"],
+            checks=json.loads(row["checks"]),
+        )
 
     def pending(self) -> list[sqlite3.Row]:
         with self.connect() as conn:
@@ -240,6 +271,7 @@ class Store:
         error: str | None = None,
         patch: str | None = None,
         paths: list[str] | None = None,
+        checks: list[CheckResult] | None = None,
     ) -> None:
         with self.connect() as conn:
             conn.execute(
@@ -249,7 +281,8 @@ class Store:
                     result = CASE WHEN cancel_requested THEN NULL ELSE ? END,
                     error = CASE WHEN cancel_requested THEN NULL ELSE ? END,
                     patch = CASE WHEN cancel_requested THEN NULL ELSE ? END,
-                    changed_paths = CASE WHEN cancel_requested THEN '[]' ELSE ? END
+                    changed_paths = CASE WHEN cancel_requested THEN '[]' ELSE ? END,
+                    checks = CASE WHEN cancel_requested THEN '[]' ELSE ? END
                 WHERE id = ? AND status = 'running'
                 """,
                 (
@@ -260,6 +293,7 @@ class Store:
                     error,
                     patch,
                     json.dumps(paths or []),
+                    json.dumps([check.model_dump() for check in checks or []]),
                     job_id,
                 ),
             )

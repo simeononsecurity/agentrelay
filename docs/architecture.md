@@ -47,6 +47,9 @@ flowchart LR
     Config --> Worker
     Worker --> Scheduler["Route by scope, capacity, pool and priority"]
     Scheduler --> Loop["Bounded coding or completion runner"]
+    Loop <--> Docker["OpenCode container and stdio inference bridge"]
+    Docker --> Verification["Separate offline verification container"]
+    Verification --> DB
     Loop <--> Git["Approved commit and in-memory edits"]
     Loop --> A["OpenAI-compatible adapter"]
     Loop --> B["Anthropic-compatible adapter"]
@@ -83,13 +86,13 @@ The worker reads Git objects for the pinned commit. It never gives a path, proce
 
 ### Exposure and support boundaries
 
-This release supports local stdio MCP, terminal monitoring and a built-in repository runner. Upstream Claude Code and OpenCode child harnesses, direct worktree editing, shell execution, session resume, calibrated routing, backend telemetry dashboards and remote MCP are outside this first implementation. Configuration and job history use separate formats. Agents see only the configured tools and these tools don't execute shell commands. Configured inference providers still receive the submitted task and any code the tools return. A public provider must belong to the workspace's explicit allowlist to see its files.
+The repo supports local stdio MCP, terminal monitoring, a built-in repository runner, and optional OpenCode 2.0.24 jobs. OpenCode runs in a container without network access and uses a narrow stdio inference bridge. Proposals use a second offline container for checks, and the same job stores the patch and check evidence. Both runners send task text and requested code to the selected inference provider on the workspace allowlist. [OpenCode operation and boundaries](opencode.md)
 
 ## Expansion priorities
 
 | Priority | Feature | Acceptance condition |
 | --- | --- | --- |
-| 1 | Isolated OpenCode or other harness runners | A per-job container uses an explicit mount, resource limits, network allowlist, and expiring credentials. Tests run inside the worker. A reviewer receives only the patch and test evidence. |
+| Shipped | Isolated OpenCode runner | A per-job container uses a disposable mount and resource limits. A narrow inference bridge holds provider keys on the host. A separate offline container verifies the patch. |
 | 2 | Shared fleet scheduling and routing evidence | Report queue wait, cooldowns, first-token latency, and provider health. Route against real evaluation results and keep an auditable reason for every choice. |
 | 3 | Parallel task batches and evaluation | Submit independent briefs against one base commit, detect overlapping patches, and compare quality and token usage across model routes on repeatable fixtures. |
 | 4 | Authenticated remote MCP and fleet UI | Use Streamable HTTP with identity-bound workspace permissions, rate limits, auditable authorization, and read-only fleet views. Keep local stdio for desktop use. |

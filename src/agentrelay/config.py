@@ -63,12 +63,40 @@ class Endpoint(StrictModel):
         return os.environ.get(self.key_env) if self.key_env else None
 
 
+class Check(StrictModel):
+    name: Name
+    argv: list[Annotated[str, Field(min_length=1, max_length=2048)]] = Field(
+        min_length=1,
+        max_length=32,
+    )
+    timeout_s: int = Field(default=60, ge=1, le=600)
+
+    @model_validator(mode="after")
+    def check_arguments(self) -> "Check":
+        if (
+            self.argv[0].startswith("-")
+            or any("\0" in arg for arg in self.argv)
+            or sum(len(arg.encode("utf-8")) for arg in self.argv) > 16_000
+        ):
+            raise ValueError("check must start with an executable and use literal arguments")
+        return self
+
+
+class Sandbox(StrictModel):
+    image: Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._:/@-]{0,255}$")]
+    cpus: float = Field(default=2, gt=0, le=16)
+    memory_mb: int = Field(default=2048, ge=256, le=32768)
+    pids: int = Field(default=128, ge=32, le=512)
+
+
 class Workspace(StrictModel):
     path: str
     endpoints: list[Name] = Field(min_length=1, max_length=32)
     include: list[str] = Field(min_length=1, max_length=64)
     exclude: list[str] = Field(default_factory=list, max_length=64)
     writable: bool = False
+    opencode: bool = False
+    checks: list[Check] = Field(default_factory=list, max_length=5)
     max_files: int = Field(default=500, ge=1, le=5000)
     max_file_bytes: int = Field(default=65_536, ge=1024, le=262_144)
 
@@ -83,6 +111,8 @@ class Workspace(StrictModel):
                 or ".." in pattern.split("/")
             ):
                 raise ValueError("workspace patterns must be relative globs")
+        if len({check.name for check in self.checks}) != len(self.checks):
+            raise ValueError("workspace check names must be unique")
         return self
 
 
@@ -98,6 +128,7 @@ class Settings(StrictModel):
     max_runtime_s: float = Field(default=600, gt=0, le=3600)
     cooldown_s: float = Field(default=10, ge=0, le=300)
     endpoints: dict[Name, Endpoint] = Field(min_length=1, max_length=32)
+    sandbox: Sandbox | None = None
     pools: dict[Name, Pool] = Field(default_factory=dict, max_length=32)
     workspaces: dict[Name, Workspace] = Field(default_factory=dict, max_length=64)
 
@@ -107,6 +138,8 @@ class Settings(StrictModel):
             if endpoint.pool is not None and endpoint.pool not in self.pools:
                 raise ValueError(f"endpoint {name} has an unknown pool")
         for name, workspace in self.workspaces.items():
+            if workspace.opencode and self.sandbox is None:
+                raise ValueError(f"workspace {name} requires sandbox configuration")
             missing = set(workspace.endpoints) - self.endpoints.keys()
             if missing:
                 raise ValueError(
@@ -116,7 +149,15 @@ class Settings(StrictModel):
 
     def fingerprint(self) -> str:
         # Order is immaterial because route tie-breaks are explicit.
-        canonical = json.dumps(self.model_dump(exclude={"state_dir"}), sort_keys=True)
+        policy = self.model_dump(exclude={"state_dir"})
+        if policy["sandbox"] is None:
+            del policy["sandbox"]
+        for workspace in policy["workspaces"].values():
+            if not workspace["opencode"]:
+                del workspace["opencode"]
+            if not workspace["checks"]:
+                del workspace["checks"]
+        canonical = json.dumps(policy, sort_keys=True)
         return hashlib.sha256(canonical.encode()).hexdigest()
 
 

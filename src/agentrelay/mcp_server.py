@@ -14,6 +14,7 @@ from .domain import (
     ProbeInfo,
     RequestId,
     RouteInfo,
+    Runner,
     Status,
     Task,
     WorkspaceInfo,
@@ -77,13 +78,15 @@ def create_server(relay: Relay) -> FastMCP:
         endpoint: Name | None = None,
         model: ModelId | None = None,
         request_id: RequestId | None = None,
+        runner: Runner = "builtin",
     ) -> JobDetail:
-        """Queue a coding task on an approved repository. Inspect by default or propose a patch."""
+        """Inspect or propose a patch using the built-in tools or approved OpenCode sandbox."""
         return await relay.submit(
             JobRequest(
                 task=task,
                 workspace=workspace,
                 mode=mode,
+                runner=runner,
                 endpoint=endpoint,
                 model=model,
                 request_id=request_id,
@@ -110,7 +113,7 @@ def create_server(relay: Relay) -> FastMCP:
 
     @server.tool(annotations=READ_LOCAL)
     def job_status(job_id: JobId) -> JobDetail:
-        """Read a job's status, result, total token usage and changed paths."""
+        """Read a job's status, result, usage, changed paths and check results."""
         return relay.store.job(job_id)
 
     @server.tool(annotations=READ_LOCAL)

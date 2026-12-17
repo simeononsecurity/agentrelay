@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from .config import ModelId, Name, StrictModel
 
 Mode = Literal["inspect", "propose", "complete"]
+Runner = Literal["builtin", "opencode"]
 Status = Literal["queued", "running", "succeeded", "failed", "cancelled", "interrupted"]
 JobId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
 RequestId = Annotated[str, Field(pattern=r"^[A-Za-z0-9._:-]{1,128}$")]
@@ -17,6 +18,7 @@ class RelayError(RuntimeError):
 
 class JobRequest(StrictModel):
     task: Task
+    runner: Runner = "builtin"
     mode: Mode = "inspect"
     workspace: Name | None = None
     endpoint: Name | None = None
@@ -34,6 +36,11 @@ class JobRequest(StrictModel):
     def check_workspace(self) -> "JobRequest":
         if (self.workspace is None) != (self.mode == "complete"):
             raise ValueError("inspect and propose require a workspace; complete uses no workspace")
+        if self.runner == "opencode":
+            if self.mode == "complete":
+                raise ValueError("OpenCode runner requires a workspace")
+            if "\0" in self.task:
+                raise ValueError("OpenCode tasks must not contain NUL characters")
         return self
 
 
@@ -58,7 +65,16 @@ class JobSummary(BaseModel):
     has_patch: bool = False
 
 
+class CheckResult(BaseModel):
+    name: Name
+    outcome: Literal["passed", "failed", "timed_out", "unavailable"]
+    exit_code: int | None
+    output: str = Field(max_length=4000)
+
+
 class JobDetail(JobSummary):
+    runner: Runner = "builtin"
+    checks: list[CheckResult] = Field(default_factory=list)
     requested_endpoint: Name | None = None
     requested_model: ModelId | None = None
     result: str | None = None
@@ -76,6 +92,7 @@ class Patch(BaseModel):
     id: JobId
     commit: str
     patch: str
+    checks: list[CheckResult] = Field(default_factory=list)
 
 
 class RouteInfo(BaseModel):
@@ -95,6 +112,8 @@ class WorkspaceInfo(BaseModel):
     name: Name
     endpoints: list[Name]
     writable: bool
+    opencode: bool = False
+    checks: list[Name] = Field(default_factory=list)
 
 
 class ProbeInfo(BaseModel):
