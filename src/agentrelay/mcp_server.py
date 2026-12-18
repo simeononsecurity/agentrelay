@@ -36,6 +36,7 @@ from .scorecards import (
     scorecards,
 )
 from .service import Relay
+from .workspace import current_commit
 
 READ_LOCAL = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 READ_PROVIDER = ToolAnnotations(readOnlyHint=True, openWorldHint=True)
@@ -153,13 +154,26 @@ def create_server(relay: Relay, *, remote: bool = False) -> FastMCP:
             routes = [route for route in routes if route.endpoint == endpoint]
         return routes[offset : offset + limit]
 
+    discovery_slots = asyncio.Semaphore(4)
+
+    async def resolve_head(item: WorkspaceInfo) -> None:
+        # Bound the entire lookup, including time spent waiting for a Git slot.
+        try:
+            async with asyncio.timeout(3), discovery_slots:
+                item.commit = await current_commit(relay.settings.workspaces[item.name])
+        except (RelayError, OSError, ValueError):
+            # Keep other workspaces visible without disclosing paths or Git errors.
+            item.commit = None
+
     @register("list_allowed_workspaces", READ_LOCAL)
-    def list_workspaces() -> list[WorkspaceInfo]:
-        """List approved repository aliases and their endpoint and proposal permissions."""
-        client = authorize("list_allowed_workspaces")
-        return [
+    async def list_workspaces() -> list[WorkspaceInfo]:
+        """List approved workspaces, capabilities and HEAD commits (null if unavailable)."""
+        client = await asyncio.to_thread(authorize, "list_allowed_workspaces")
+        visible = [
             item for item in relay.workspaces() if client is None or item.name in client.workspaces
         ]
+        await asyncio.gather(*(resolve_head(item) for item in visible))
+        return visible
 
     @register("check_inference_endpoint", READ_PROVIDER)
     async def probe_endpoint(endpoint: Name) -> ProbeInfo:

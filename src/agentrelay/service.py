@@ -104,7 +104,14 @@ class Relay:
 
     def workspaces(self) -> list[WorkspaceInfo]:
         return [
-            WorkspaceInfo(name=name, endpoints=workspace.endpoints, writable=workspace.writable)
+            WorkspaceInfo(
+                name=name,
+                endpoints=workspace.endpoints,
+                writable=workspace.writable,
+                opencode=workspace.opencode,
+                checks=[check.name for check in workspace.checks],
+                protected_checks=[check.name for check in workspace.protected_checks],
+            )
             for name, workspace in sorted(self.settings.workspaces.items())
         ]
 

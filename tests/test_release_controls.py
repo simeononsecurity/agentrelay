@@ -231,8 +231,8 @@ def test_evidence_routes_only_after_complete_paired_rounds(tmp_path):
 
 def test_authenticated_mcp_filters_resources_and_aliases(tmp_path, monkeypatch):
     root = tmp_path / "repo"
-    repo(root)
-    data = settings_for(root, retention_days=1)
+    commit = repo(root)
+    data = settings_for(root, retention_days=1, checks=[{"name": "unit", "argv": ["make"]}])
     data["workspaces"]["other"] = {**data["workspaces"]["demo"], "endpoints": ["beta"]}
     data["workspaces"]["demo"]["endpoints"] = ["alpha"]
     tokens = {name: secrets.token_urlsafe(32) for name in ("ONE", "TWO")}
@@ -291,6 +291,15 @@ def test_authenticated_mcp_filters_resources_and_aliases(tmp_path, monkeypatch):
                     "submit_combined_patch_verification",
                 } <= available
                 models = await session.call_tool("list_inference_models", {})
+                listing = await session.call_tool("list_allowed_workspaces", {})
+                (workspace,) = listing.structuredContent["result"]
+                assert workspace["name"] == ("demo" if label == "ONE" else "other")
+                assert workspace["opencode"] is True
+                assert workspace["checks"] == ["unit"]
+                assert workspace["protected_checks"] == ["verify"]
+                assert workspace["commit"] == commit
+                assert str(root) not in str(workspace)
+                assert "argv" not in workspace and "executable" not in workspace
                 assert [route["endpoint"] for route in models.structuredContent["result"]] == [
                     "alpha" if label == "ONE" else "beta",
                 ]
@@ -359,6 +368,20 @@ def test_authenticated_mcp_filters_resources_and_aliases(tmp_path, monkeypatch):
     assert {"one", "two"} == {entry.client_id for entry in entries}
     assert any(entry.outcome == "denied" for entry in entries)
     assert not any(token in str(entries) for token in tokens.values())
+
+
+def test_workspace_discovery_survives_missing_checkout(tmp_path):
+    root = tmp_path / "repo"
+    commit = repo(root)
+    data = settings_for(root)
+    data["workspaces"]["missing"] = {**data["workspaces"]["demo"], "path": str(root / "absent")}
+    relay = Relay(Settings.model_validate(data), Store(tmp_path / "state"))
+    server = create_server(relay)
+    _, listing = asyncio.run(server.call_tool("list_workspaces", {}))
+    assert {row["name"]: row["commit"] for row in listing["result"]} == {
+        "demo": commit,
+        "missing": None,
+    }
 
 
 def test_remote_credentials_cannot_reuse_inference_credentials(tmp_path, monkeypatch):

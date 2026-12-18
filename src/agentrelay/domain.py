@@ -196,6 +196,7 @@ class WorkspaceInfo(BaseModel):
     name: Name
     endpoints: list[Name]
     writable: bool
+    commit: str | None = None
     opencode: bool = False
     checks: list[Name] = Field(default_factory=list)
     protected_checks: list[Name] = Field(default_factory=list)

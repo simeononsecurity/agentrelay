@@ -73,3 +73,55 @@ A worker holds a renewable 30-second job lease. If the lease expires, another wo
 SQLite remains the default. Start PostgreSQL with an empty AgentRelay database. Its job history is separate from the SQLite history, which remains accessible through the original configuration.
 
 Before upgrading an existing deployment, drain jobs and back up the database. Start the listener and workers on the same AgentRelay build before enabling OIDC or sharing the upgraded queue.
+
+## Live review loop
+
+Run this workflow from an MCP client with access to the target workspace.
+Use the gateway's tool prefix. Keep one coordinator responsible for the
+deployment and all decisions. Give reviewers read-only jobs.
+
+1. Pick a tested Git commit. Record the expected project name and version
+   directly from its `pyproject.toml`. Check the worker and listener revisions
+   on the service host. Call `list_allowed_workspaces` and compare the selected
+   workspace's `commit` with the target. A null value means Git lookup failed
+   or timed out. Check the checkout before sending work. Discovery reports
+   current HEAD. The commit returned at submission pins the job.
+2. Call `list_inference_models` and `get_workspace_budget`. Select approved,
+   credential-ready local routes with tool support. Preserve existing
+   concurrency limits. Keep batches small enough to stay under the queue
+   age limit. Use a unique request ID per commit, round and batch. Reuse
+   the same ID and arguments after a transport failure.
+3. Call `submit_job_batch` in `inspect` mode with an explicit endpoint and
+   model per item. For a single item use `submit_workspace_job`. Send each
+   route this task, without supplying the expected answer.
+
+   > Read pyproject.toml with read_file. Return only the project name and
+   > version from the project table, separated by a space.
+
+4. Track every ID with `get_job_batch_status` and `get_job_status`. Require
+   success, the requested route, the target commit, at least two model
+   requests, the expected answer and no changes. Record unexpected responses
+   separately from transport failures. Repeat with a fresh request ID to
+   exercise inference again. A replay of the same job counts once.
+5. Dispatch independent reviewers in a new inspect batch on the same commit.
+   Include sanitized measurements from the probes. Assign each reviewer a
+   specific source file and test. Ask for PASS or BLOCK, source evidence,
+   and any unmet condition. Suggested assignments follow.
+
+   | Reviewer | Verify |
+   | --- | --- |
+   | Access | Only authorized workspaces reach Git lookup. Responses omit paths and check commands. |
+   | Reliability | Missing checkouts and timeouts leave healthy workspaces visible. |
+   | Integration | The reported commit and configured capabilities match the checkout and tests. |
+
+6. Check each answer against the source and measured results. Missing evidence,
+   wrong revisions, failed probes and unresolved objections block approval.
+   Reproduce failures, add regression coverage, fix the cause and rerun tests.
+   Before an authorized update, drain the queue, back up configuration and
+   data, and retain the prior build. Verify both services and `/readyz` after
+   the update. Roll back on failed startup. Restart at step 1 after changes.
+
+Stop when two consecutive probe rounds pass and all reviewers approve the
+same commit. Pause on budget exhaustion, an unsafe update or a persistent
+external failure. Keep the commit, job IDs, route, timing and verdicts in a
+private report. Omit credentials, raw prompts and private infrastructure details.

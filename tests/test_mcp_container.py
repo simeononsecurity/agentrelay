@@ -173,6 +173,7 @@ can_submit = true
                     assert [row["name"] for row in workspaces.structuredContent["result"]] == [
                         "demo"
                     ]
+                    assert workspaces.structuredContent["result"][0]["commit"] == commit
                     queued = await session.call_tool(
                         "submit_workspace_job",
                         {"task": "Read marker.txt.", "workspace": "demo", "mode": "inspect"},
