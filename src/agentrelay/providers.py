@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -16,9 +17,10 @@ MAX_RESPONSE_BYTES = 1_000_000
 
 
 class ProviderError(RelayError):
-    def __init__(self, message: str, *, cooldown: bool = False):
+    def __init__(self, message: str, *, cooldown: bool = False, status: int | None = None):
         super().__init__(message)
         self.cooldown = cooldown
+        self.status = status
 
 
 @dataclass(frozen=True)
@@ -41,36 +43,62 @@ def token_count(value: Any) -> int | None:
     return value if type(value) is int and 0 <= value <= 1_000_000_000 else None
 
 
-def catalog_ids(entries: list[Any], endpoint: Endpoint) -> set[str]:
-    """Keep literal model IDs and recognize explicitly configured gateway routes."""
+def valid_model_id(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and 1 <= len(value) <= 160
+        and all(32 <= ord(char) < 0xD800 or 0xE000 <= ord(char) for char in value)
+    )
+
+
+def catalog_provider(entry: dict[str, Any]) -> str | None:
+    metadata = entry.get("metadata")
+    provider = metadata.get("provider") if isinstance(metadata, dict) else None
+    prefix = provider.get("id") if isinstance(provider, dict) else None
+    if (
+        isinstance(prefix, str)
+        and 0 < len(prefix) < 160
+        and prefix.isprintable()
+        and not any(char.isspace() for char in prefix)
+        and "/" not in prefix
+    ):
+        return prefix
+    return None
+
+
+def catalog_ids(payload: dict[str, Any], endpoint: Endpoint) -> set[str]:
+    """Prefer the standard list when a server returns both catalog formats."""
+    native = "data" not in payload and endpoint.protocol == "openai"
+    entries = payload.get("models" if native else "data")
+    if not isinstance(entries, list):
+        raise ProviderError("endpoint returned an invalid model catalog")
     served = set()
     for entry in entries:
         if not isinstance(entry, dict):
             continue
-        model = entry.get("id")
-        if (
-            not isinstance(model, str)
-            or not 1 <= len(model) <= 160
-            or not all(32 <= ord(char) < 0xD800 or 0xE000 <= ord(char) for char in model)
-        ):
+        if native:
+            model = entry.get("name") or entry.get("model")
+            if valid_model_id(model):
+                served.add(model)
             continue
-        served.add(model)
-        # Inspect each row before deduplication. Gateways can repeat a model
-        # with different provider IDs. Ownership is not a routing instruction.
-        metadata = entry.get("metadata")
-        provider = metadata.get("provider") if isinstance(metadata, dict) else None
-        prefix = provider.get("id") if isinstance(provider, dict) else None
-        if (
-            isinstance(prefix, str)
-            and 0 < len(prefix) < 160
-            and prefix.isprintable()
-            and not any(char.isspace() for char in prefix)
-            and "/" not in prefix
-            and not model.startswith(f"{prefix}/")
-        ):
-            qualified = f"{prefix}/{model}"
-            if qualified in endpoint.models:
-                served.add(qualified)
+
+        model = entry.get("id")
+        if not isinstance(model, str) or not model:
+            continue
+        # A long GGUF path may still have a short, configured server alias.
+        aliases = entry.get("aliases")
+        names = aliases if isinstance(aliases, list) else []
+        prefix = catalog_provider(entry)
+        for name in (model, *names):
+            if not valid_model_id(name):
+                continue
+            if name == model or name in endpoint.models:
+                served.add(name)
+            # Resolve each row separately before merging duplicate model names.
+            if prefix and not name.startswith(f"{prefix}/"):
+                qualified = f"{prefix}/{name}"
+                if qualified in endpoint.models:
+                    served.add(qualified)
     return served
 
 
@@ -157,6 +185,7 @@ class Provider:
                     code = response.status_code
                     raise ProviderError(
                         f"endpoint returned HTTP {code}; check configuration or provider logs",
+                        status=code,
                         cooldown=code in {408, 429} or code >= 500,
                     )
                 if response.headers.get("content-encoding", "identity").lower() != "identity":
@@ -185,15 +214,27 @@ class Provider:
             pass
         raise ProviderError("endpoint returned an invalid JSON object")
 
+    async def catalog(self) -> dict[str, Any]:
+        try:
+            return await self.request("GET", "/models")
+        except ProviderError as error:
+            root = self.endpoint.base_url.rstrip("/")
+            # Never forward a key or leave a tenant's configured URL prefix.
+            if (
+                error.status not in {404, 405}
+                or self.endpoint.protocol != "openai"
+                or self.endpoint.key_env is not None
+                or urlsplit(root).path != "/v1"
+            ):
+                raise
+        native = self.endpoint.model_copy(update={"base_url": root.removesuffix("/v1") + "/api"})
+        return await Provider(self.client, native).request("GET", "/tags")
+
     async def models(self, name: str) -> ProbeInfo:
         started = time.monotonic()
         served, missing, error = [], [], None
         try:
-            payload = await self.request("GET", "/models")
-            entries = payload.get("data")
-            if not isinstance(entries, list):
-                raise ProviderError("endpoint returned an invalid model catalog")
-            available = catalog_ids(entries, self.endpoint)
+            available = catalog_ids(await self.catalog(), self.endpoint)
             missing = sorted(self.endpoint.models.keys() - available)
             served = sorted(available)
             # Remote callers see only configured IDs. Reserve their slots before

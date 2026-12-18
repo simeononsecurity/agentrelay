@@ -36,6 +36,29 @@ string for inference and never retries a request under another provider.
 To confirm inference health, run a small job on the selected route and
 verify the answer.
 
+### Provider differences
+
+Use the OpenAI-compatible API root ending in `/v1` for the servers below.
+Keep the exact inference name, including any namespace, tag or quantization.
+
+| Server | Catalog behavior | What to configure |
+| --- | --- | --- |
+| [Ollama](https://docs.ollama.com/api/tags) | OpenAI IDs or native `models[].name` with `model` as a fallback | An installed name such as `coder:7b` |
+| [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md) | The ID might be a GGUF path. The server also advertises aliases. | A stable name set with `--alias` |
+| [Strata](https://github.com/niko1221/strata/blob/main/docs/DETAILS.md) | Model IDs and optional `aliases[]`. An idle model might load on first use. | The name exposed by your server or broker |
+| [LiteLLM](https://docs.litellm.ai/docs/proxy/configs) | The proxy lists model groups available to the caller. | The public `model_name` |
+| [vLLM](https://docs.vllm.ai/en/latest/serving/openai_compatible_server/) | Each served name is an ID. | A configured `--served-model-name` |
+
+AgentRelay checks aliases against configured IDs, including provider-qualified
+names. Tags, filenames extracted from paths and display names never create
+routes. An explicit `data` array takes precedence over `models`, even when empty.
+
+If an OpenAI endpoint at the root `/v1` has no configured key and returns
+HTTP 404 or 405 for `/v1/models`, discovery tries `/api/tags` on the same
+origin. Authentication failures, tenant-specific paths and rate limits
+never trigger this fallback. Inference still uses `/v1/chat/completions`.
+Native Ollama chat endpoints require a separate inference adapter.
+
 ## Live MCP job updates
 
 Call `watch_job` with a job ID and a progress callback or MCP progress token. The tool reports changes for up to 20 seconds and returns the latest job status. Reissue the call if the job is still active.
