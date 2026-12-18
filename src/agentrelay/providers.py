@@ -171,12 +171,16 @@ class Provider:
                 }
             )
             missing = sorted(self.endpoint.models.keys() - set(served))
+            # Remote callers see only configured IDs. Reserve their slots before
+            # truncating a shared catalog (an endpoint config allows at most 100).
+            if len(served) > 100:
+                served.sort(key=lambda model: model not in self.endpoint.models)
         except ProviderError as failure:
             error = str(failure)
         return ProbeInfo(
             endpoint=name,
             reachable=error is None,
-            served_models=served[:100],
+            served_models=sorted(served[:100]),
             missing_models=missing,
             error=error,
             latency_ms=int((time.monotonic() - started) * 1000),

@@ -93,6 +93,26 @@ def setup(tmp_path, repo=None):
     return Relay(settings, Store(tmp_path / "state"))
 
 
+def test_large_provider_catalog_keeps_configured_models(tmp_path, monkeypatch):
+    from agentrelay.providers import Provider
+
+    endpoint = setup(tmp_path).settings.endpoints["one"]
+    monkeypatch.setenv(endpoint.key_env, "fixture")
+    endpoint.models["missing"] = endpoint.models["fixture"]
+    catalog = [{"id": f"extra-{i:03d}"} for i in range(110)] + [{"id": "fixture"}]
+
+    async def probe():
+        transport = httpx.MockTransport(lambda request: response({"data": catalog}))
+        async with httpx.AsyncClient(transport=transport) as client:
+            return await Provider(client, endpoint).models("one")
+
+    report = asyncio.run(probe())
+    assert report.reachable
+    assert report.missing_models == ["missing"]
+    assert len(report.served_models) == 100
+    assert set(report.served_models).intersection(endpoint.models) == {"fixture"}
+
+
 def completion(text, calls=None):
     return response(
         {
