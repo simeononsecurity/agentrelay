@@ -41,6 +41,39 @@ def token_count(value: Any) -> int | None:
     return value if type(value) is int and 0 <= value <= 1_000_000_000 else None
 
 
+def catalog_ids(entries: list[Any], endpoint: Endpoint) -> set[str]:
+    """Keep literal model IDs and recognize explicitly configured gateway routes."""
+    served = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        model = entry.get("id")
+        if (
+            not isinstance(model, str)
+            or not 1 <= len(model) <= 160
+            or not all(32 <= ord(char) < 0xD800 or 0xE000 <= ord(char) for char in model)
+        ):
+            continue
+        served.add(model)
+        # Inspect each row before deduplication. Gateways can repeat a model
+        # with different provider IDs. Ownership is not a routing instruction.
+        metadata = entry.get("metadata")
+        provider = metadata.get("provider") if isinstance(metadata, dict) else None
+        prefix = provider.get("id") if isinstance(provider, dict) else None
+        if (
+            isinstance(prefix, str)
+            and 0 < len(prefix) < 160
+            and prefix.isprintable()
+            and not any(char.isspace() for char in prefix)
+            and "/" not in prefix
+            and not model.startswith(f"{prefix}/")
+        ):
+            qualified = f"{prefix}/{model}"
+            if qualified in endpoint.models:
+                served.add(qualified)
+    return served
+
+
 class Provider:
     def __init__(
         self,
@@ -160,17 +193,9 @@ class Provider:
             entries = payload.get("data")
             if not isinstance(entries, list):
                 raise ProviderError("endpoint returned an invalid model catalog")
-            served = sorted(
-                {
-                    entry["id"]
-                    for entry in entries
-                    if isinstance(entry, dict)
-                    and isinstance(entry.get("id"), str)
-                    and 0 < len(entry["id"]) <= 160
-                    and all(32 <= ord(char) < 0xD800 or 0xE000 <= ord(char) for char in entry["id"])
-                }
-            )
-            missing = sorted(self.endpoint.models.keys() - set(served))
+            available = catalog_ids(entries, self.endpoint)
+            missing = sorted(self.endpoint.models.keys() - available)
+            served = sorted(available)
             # Remote callers see only configured IDs. Reserve their slots before
             # truncating a shared catalog (an endpoint config allows at most 100).
             if len(served) > 100:

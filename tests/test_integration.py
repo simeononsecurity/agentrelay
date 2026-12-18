@@ -93,13 +93,77 @@ def setup(tmp_path, repo=None):
     return Relay(settings, Store(tmp_path / "state"))
 
 
+@pytest.mark.parametrize("endpoint_name", ["one", "two"])
+def test_catalog_preserves_exact_and_provider_qualified_ids(tmp_path, monkeypatch, endpoint_name):
+    from agentrelay.providers import Provider
+
+    endpoint = setup(tmp_path).settings.endpoints[endpoint_name]
+    monkeypatch.setenv(endpoint.key_env, "fixture")
+    expected = {"plain", "org/model", "east/shared", "west/shared", "west/org/nested"}
+    missing = {"other/shared", "shared-case", "east/east/shared", "east/bad", "owner/plain"}
+    endpoint.models = dict.fromkeys(expected | missing, endpoint.models["fixture"])
+    entries = [
+        {"id": "plain", "owned_by": "owner"},
+        {"id": "org/model"},
+        {"id": "east/shared", "metadata": {"provider": {"id": "east"}}},
+        {"id": "shared", "metadata": {"provider": {"id": "east"}}},
+        {"id": "shared", "metadata": {"provider": {"id": "west"}}},
+        {"id": "shared", "metadata": {"provider": {"id": "unused"}}},
+        {"id": "org/nested", "metadata": {"provider": {"id": "west"}}},
+        {"id": "Shared-Case"},
+        {"id": "bad", "metadata": {"provider": {"id": ["east"]}}},
+        {"id": "bad", "metadata": {"provider": "east"}},
+        {"id": "bad", "metadata": None},
+    ]
+
+    async def probe():
+        transport = httpx.MockTransport(lambda request: response({"data": entries}))
+        async with httpx.AsyncClient(transport=transport) as client:
+            return await Provider(client, endpoint).models(endpoint_name)
+
+    report = asyncio.run(probe())
+    assert report.reachable
+    assert report.missing_models == sorted(missing)
+    assert report.served_models == sorted(expected | {entry["id"] for entry in entries})
+
+
+def test_catalog_match_does_not_rewrite_inference(tmp_path, monkeypatch):
+    relay = setup(tmp_path)
+    endpoint = relay.settings.endpoints["one"]
+    monkeypatch.setenv(endpoint.key_env, "fixture")
+    endpoint.models = {"west/shared": endpoint.models["fixture"]}
+    model = "west/shared"
+
+    def handler(request):
+        if request.method == "GET":
+            return response({"data": [{"id": "shared", "metadata": {"provider": {"id": "west"}}}]})
+        assert json.loads(request.content)["model"] == model
+        return completion("verified")
+
+    async def exercise():
+        from agentrelay.providers import Provider
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            provider = Provider(client, endpoint)
+            assert (await provider.models("one")).missing_models == []
+            routes = relay.routes(
+                JobRequest(mode="complete", endpoint="one", model=model, task="x")
+            )
+            assert len(routes) == 1
+            assert (await provider.turn(routes[0].model, "test", [], [])).text == "verified"
+
+    asyncio.run(exercise())
+
+
 def test_large_provider_catalog_keeps_configured_models(tmp_path, monkeypatch):
     from agentrelay.providers import Provider
 
     endpoint = setup(tmp_path).settings.endpoints["one"]
     monkeypatch.setenv(endpoint.key_env, "fixture")
     endpoint.models["missing"] = endpoint.models["fixture"]
+    endpoint.models["west/fixture"] = endpoint.models["fixture"]
     catalog = [{"id": f"extra-{i:03d}"} for i in range(110)] + [{"id": "fixture"}]
+    catalog.append({"id": "fixture", "metadata": {"provider": {"id": "west"}}})
 
     async def probe():
         transport = httpx.MockTransport(lambda request: response({"data": catalog}))
@@ -110,7 +174,7 @@ def test_large_provider_catalog_keeps_configured_models(tmp_path, monkeypatch):
     assert report.reachable
     assert report.missing_models == ["missing"]
     assert len(report.served_models) == 100
-    assert set(report.served_models).intersection(endpoint.models) == {"fixture"}
+    assert set(report.served_models).intersection(endpoint.models) == {"fixture", "west/fixture"}
 
 
 def completion(text, calls=None):

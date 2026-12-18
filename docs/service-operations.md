@@ -17,6 +17,25 @@ ready_max_queue_age_s = 300
 
 Workers publish a heartbeat every five seconds. A queue becomes unready when its oldest waiting job exceeds the configured age. An empty queue still needs a recent heartbeat.
 
+## Model catalog matching
+
+Configure the exact model ID your endpoint accepts for inference.
+`check_inference_endpoint` compares configured IDs with `data[].id` from
+`GET /models` on the configured API root. Matching is case-sensitive.
+
+| Catalog entry | Configured model IDs recognized |
+| --- | --- |
+| `{"id":"model-a"}` | `model-a` |
+| `{"id":"west/model-a"}` | `west/model-a` |
+| `{"id":"model-a","metadata":{"provider":{"id":"west"}}}` | `model-a` and `west/model-a` |
+
+AgentRelay checks each provider separately when a gateway repeats a model.
+Only explicitly configured routes qualify. Ownership fields such as
+`owned_by` have no routing effect. Discovery preserves the configured model
+string for inference and never retries a request under another provider.
+To confirm inference health, run a small job on the selected route and
+verify the answer.
+
 ## Live MCP job updates
 
 Call `watch_job` with a job ID and a progress callback or MCP progress token. The tool reports changes for up to 20 seconds and returns the latest job status. Reissue the call if the job is still active.
