@@ -322,6 +322,8 @@ def test_authenticated_mcp_filters_resources_and_aliases(tmp_path, monkeypatch):
                     return
                 for tool, args in (
                     ("job_status", {"job_id": private.id}),
+                    ("get_job_progress", {"job_id": private.id}),
+                    ("find_submission", {"workspace": "other", "request_id": "not-visible"}),
                     ("get_job_patch", {"job_id": private.id}),
                     ("cancel_agent_job", {"job_id": private.id}),
                     ("wait_for_job", {"job_id": private.id}),

@@ -114,7 +114,9 @@ def test_streamable_http_watch_reports_live_transitions(tmp_path, monkeypatch):
         url = f"http://127.0.0.1:{port}/mcp"
         relay, token = listener(tmp_path, monkeypatch, port=port, stream_progress=True)
         app = create_remote_app(
-            create_server(relay, remote=True), relay.settings.remote, relay.store
+            create_server(relay, remote=True, canonical_only=True),
+            relay.settings.remote,
+            relay.store,
         )
 
         async def verify():
@@ -144,6 +146,8 @@ def test_streamable_http_watch_reports_live_transitions(tmp_path, monkeypatch):
             try:
                 async with httpx.AsyncClient(trust_env=False, timeout=12) as http:
                     async with connect(http, url, token) as session:
+                        names = {tool.name for tool in (await session.list_tools()).tools}
+                        assert "submit_workspace_job" in names and "run_agent" not in names
                         submitted = await session.call_tool(
                             "submit_workspace_job", {"task": "Report done.", "workspace": "demo"}
                         )
@@ -163,6 +167,10 @@ def test_streamable_http_watch_reports_live_transitions(tmp_path, monkeypatch):
                         ]
                         assert events[0][1]["queue_position"] == 1
                         assert events[1][1]["model"] == "fixture"
+                        polled = await session.call_tool(
+                            "get_job_progress", {"job_id": submitted.structuredContent["id"]}
+                        )
+                        assert polled.structuredContent == events[-1][1]
             finally:
                 stop.set()
                 release.set()
@@ -268,6 +276,7 @@ def test_oidc_job_and_batch_ownership(tmp_path, monkeypatch):
                     "submit_job_batch",
                     {
                         "workspace": "demo",
+                        "request_id": "same-request",
                         "items": [
                             {"task": task, "mode": "inspect"} for task in ("First", "Second")
                         ],
@@ -276,11 +285,27 @@ def test_oidc_job_and_batch_ownership(tmp_path, monkeypatch):
                 assert not batch.isError
                 batch_id = batch.structuredContent["id"]
                 batch_jobs = [row["id"] for row in batch.structuredContent["jobs"]]
+                lookup = {"workspace": "demo", "request_id": "same-request"}
+                recovered = await alice.call_tool("find_submission", lookup)
+                assert recovered.structuredContent == {"job_id": job_id, "batch_id": batch_id}
+                assert not (await alice.call_tool("get_job_progress", {"job_id": job_id})).isError
             for other in (legacy, token("bob")):
                 async with connect(http, RESOURCE, other) as caller:
+                    empty = await caller.call_tool("find_submission", lookup)
+                    assert empty.structuredContent == {"job_id": None, "batch_id": None}
                     own = await caller.call_tool("submit_workspace_job", args)
                     assert not own.isError and own.structuredContent["id"] != job_id
+                    found = await caller.call_tool("find_submission", lookup)
+                    assert found.structuredContent == {
+                        "job_id": own.structuredContent["id"],
+                        "batch_id": None,
+                    }
+                    own_progress = await caller.call_tool(
+                        "get_job_progress", {"job_id": own.structuredContent["id"]}
+                    )
+                    assert own_progress.structuredContent["queue_position"] == 1
                     for tool in (
+                        "get_job_progress",
                         "get_job_status",
                         "get_job_patch",
                         "watch_job",

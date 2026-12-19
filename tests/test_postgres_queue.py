@@ -11,6 +11,7 @@ from agentrelay.batches import BatchRequest, BatchService
 from agentrelay.config import Settings
 from agentrelay.controls import budget_status
 from agentrelay.domain import JobRequest, Usage
+from agentrelay.mcp_server import create_server
 from agentrelay.remote import RemotePrincipal, audit, audit_history
 from agentrelay.scorecards import scorecards
 from agentrelay.service import Relay
@@ -66,6 +67,22 @@ def test_postgres_claim_is_atomic_and_expired_worker_is_fenced(postgres):
     result = first.job(job)
     assert result.status == "interrupted" and result.result is None
     assert not first.claim(job, "fixture", "fixture", worker_id=other)
+
+
+def test_submission_lookup_across_postgres_connections(postgres, tmp_path):
+    writer, reader = postgres
+    settings = Settings(
+        endpoints={"local": {"base_url": "https://example.test/v1", "models": {"fixture": {}}}},
+        workspaces={"demo": {"path": str(tmp_path), "endpoints": ["local"], "include": ["*.py"]}},
+    )
+    server = create_server(Relay(settings, reader))
+    for key, owner in (("local-job", None), ("owned-job", "alice")):
+        request = JobRequest(workspace="demo", request_id=key, task="Read the fixture")
+        job_id = writer.submit(request, "fixture", "a" * 40, 10, owner=owner)
+        _, lookup = asyncio.run(
+            server.call_tool("find_submission", {"workspace": "demo", "request_id": key})
+        )
+        assert lookup == {"job_id": None if owner else job_id, "batch_id": None}
 
 
 def test_workers_match_capabilities_and_share_capacity(postgres, tmp_path):

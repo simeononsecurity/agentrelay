@@ -29,8 +29,11 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Local-first MCP model delegation")
     parser.add_argument("--config", type=Path, default=Path("agentrelay.toml"))
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("mcp", help="serve MCP over stdio")
-    commands.add_parser("mcp-http", help="serve configured authenticated Streamable HTTP")
+    for command, transport in (("mcp", "stdio"), ("mcp-http", "authenticated Streamable HTTP")):
+        listener = commands.add_parser(command, help=f"serve MCP over {transport}")
+        listener.add_argument(
+            "--canonical-only", action="store_true", help="omit compatibility tool aliases"
+        )
     commands.add_parser("expire-payloads", help="run configured retention now")
     commands.add_parser("worker", help="dispatch queued jobs")
     probe = commands.add_parser("check", help="probe configured model catalogs")
@@ -130,11 +133,12 @@ def dispatch(relay: Relay, args: argparse.Namespace) -> int:
         case "expire-payloads":
             print(json.dumps({"expired": expire_payloads(relay.store, relay.settings)}))
         case "mcp":
-            create_server(relay).run(transport="stdio")
+            create_server(relay, canonical_only=args.canonical_only).run(transport="stdio")
         case "mcp-http":
             if relay.settings.remote is None:
                 raise RelayError("configure [remote] before starting Streamable HTTP")
-            run_remote(create_server(relay, remote=True), relay.settings.remote, relay.store)
+            server = create_server(relay, remote=True, canonical_only=args.canonical_only)
+            run_remote(server, relay.settings.remote, relay.store)
         case "worker":
             asyncio.run(run_worker(relay))
         case "check":

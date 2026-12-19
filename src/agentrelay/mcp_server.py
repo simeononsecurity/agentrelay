@@ -1,5 +1,4 @@
 import asyncio
-import json
 import time
 from hashlib import sha256
 from typing import Annotated, Literal
@@ -14,6 +13,7 @@ from .controls import BudgetStatus, budget_status
 from .domain import (
     JobDetail,
     JobId,
+    JobProgress,
     JobRequest,
     JobsPage,
     Patch,
@@ -23,6 +23,7 @@ from .domain import (
     RouteInfo,
     Runner,
     Status,
+    SubmissionLookup,
     Task,
     WorkspaceInfo,
 )
@@ -54,7 +55,7 @@ CANCEL_JOB = ToolAnnotations(
 )
 
 
-def create_server(relay: Relay, *, remote: bool = False) -> FastMCP:
+def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = False) -> FastMCP:
     server = FastMCP(
         "AgentRelay",
         stateless_http=remote,
@@ -63,16 +64,19 @@ def create_server(relay: Relay, *, remote: bool = False) -> FastMCP:
             "Use submit_workspace_job, then get_job_status or wait_for_job. "
             "Use submit_job_batch for independent jobs on one Git commit. "
             "Use get_job_patch to review a proposal and its checks. "
-            "Use a stable request_id when retrying a submission."
+            "Use a stable request_id on retries and find_submission to recover lost IDs. "
+            "Use get_job_progress for a compact status without model output."
         ),
     )
 
     def register(name: str, annotations: ToolAnnotations):
         def decorate(function):
-            server.tool(name=name, annotations=annotations)(function)
-            if name != function.__name__:
+            title = name.replace("_", " ").capitalize()
+            server.tool(name=name, title=title, annotations=annotations)(function)
+            if not canonical_only and name != function.__name__:
                 server.tool(
                     name=function.__name__,
+                    title=f"{title} (compatibility alias)",
                     description=f"Compatibility alias for {name}. {function.__doc__}",
                     annotations=annotations,
                 )(function)
@@ -285,6 +289,26 @@ def create_server(relay: Relay, *, remote: bool = False) -> FastMCP:
             )
         )
 
+    @register("find_submission", READ_LOCAL)
+    def find_submission(workspace: Name, request_id: RequestId) -> SubmissionLookup:
+        """Recover workspace job and batch IDs after a lost response. Null means no match."""
+        client = authorize("find_submission", workspace=workspace, scoped=True)
+        if workspace not in relay.settings.workspaces:
+            raise RelayError("unknown workspace")
+        key = scoped_key(client, workspace, request_id)
+        owner = client.owner if client else None
+        # Job and batch keys are independent. Never return another owner's ID,
+        # even if a local caller supplies a remote key verbatim.
+        with relay.store.connect() as conn:
+            row = conn.execute(
+                "SELECT (SELECT id FROM jobs WHERE workspace = ? AND request_id = ? "
+                "AND owner IS NOT DISTINCT FROM ?) AS job_id, "
+                "(SELECT id FROM batches WHERE workspace = ? AND request_id = ? "
+                "AND owner IS NOT DISTINCT FROM ?) AS batch_id",
+                (workspace, key, owner, workspace, key, owner),
+            ).fetchone()
+        return SubmissionLookup(job_id=row["job_id"], batch_id=row["batch_id"])
+
     @register("get_job_status", READ_LOCAL)
     def job_status(job_id: JobId) -> JobDetail:
         """Read result, check evidence, usage and why the worker chose the endpoint and model."""
@@ -310,6 +334,37 @@ def create_server(relay: Relay, *, remote: bool = False) -> FastMCP:
         )
         return await relay.wait(job_id, timeout_s)
 
+    def progress(job: JobDetail, client) -> JobProgress:
+        position = None
+        if job.status == "queued":
+            position = relay.store.queue_position(
+                job, scoped=client is not None, owner=client.owner if client else None
+            )
+        return JobProgress(
+            status=job.status,
+            queue_position=position,
+            endpoint=job.endpoint,
+            model=job.model,
+            routing_reason=job.routing.reason if job.routing else None,
+            checks={check.name: check.outcome for check in job.checks},
+            protected_checks={check.name: check.comparison for check in job.protected_checks},
+            failure_kind=job.failure_kind,
+            cancel_requested=job.cancel_requested,
+            has_patch=job.has_patch,
+            artifact_expired=job.artifact_expired,
+        )
+
+    @register("get_job_progress", READ_LOCAL)
+    def get_job_progress(job_id: JobId) -> JobProgress:
+        """Poll queue position, route and check outcomes without output, paths or logs."""
+        client = authorize(
+            "get_job_progress",
+            workspace=resource_workspace("jobs", job_id),
+            target=job_id,
+            scoped=True,
+        )
+        return progress(relay.store.job(job_id), client)
+
     @register("watch_job", READ_LOCAL)
     async def watch_job(
         job_id: JobId,
@@ -325,30 +380,7 @@ def create_server(relay: Relay, *, remote: bool = False) -> FastMCP:
         sequence = 0
         while True:
             job = await asyncio.to_thread(relay.store.job, job_id)
-            queued = job.status == "queued"
-            position = (
-                await asyncio.to_thread(
-                    relay.store.queue_position,
-                    job,
-                    scoped=client is not None,
-                    owner=client.owner if client else None,
-                )
-                if queued
-                else None
-            )
-            message = json.dumps(
-                {
-                    "status": job.status,
-                    "queue_position": position,
-                    "endpoint": job.endpoint,
-                    "model": job.model,
-                    "routing_reason": job.routing.reason if job.routing else None,
-                    "checks": {check.name: check.outcome for check in job.checks},
-                    "protected_checks": {
-                        check.name: check.comparison for check in job.protected_checks
-                    },
-                }
-            )
+            message = (await asyncio.to_thread(progress, job, client)).model_dump_json()
             if message != previous:
                 await ctx.report_progress(sequence, message=message)
                 previous = message

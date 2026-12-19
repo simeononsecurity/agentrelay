@@ -89,7 +89,7 @@ The worker reads Git objects for the pinned commit. It never gives a path, proce
 
 ### Exposure and support boundaries
 
-The repo supports local stdio MCP, terminal monitoring, a built-in repository runner, and optional OpenCode 2.0.24 jobs. OpenCode runs in a container without network access and uses a narrow stdio inference bridge. Proposals run configured checks in offline containers. Protected checks compare separate base and candidate snapshots, and the job stores the patch, check evidence, and routing explanation. Both runners send task text and requested code to the selected inference provider on the workspace allowlist. [OpenCode operation and boundaries](opencode.md)
+The repo supports local stdio MCP, terminal monitoring, a built-in repository runner, and optional OpenCode 2.6.4 jobs. OpenCode runs in a container without network access and uses a narrow stdio inference bridge. Proposals run configured checks in offline containers. Protected checks compare separate base and candidate snapshots, and the job stores the patch, check evidence, and routing explanation. Both runners send task text and requested code to the selected inference provider on the workspace allowlist. [OpenCode operation and boundaries](opencode.md)
 
 ## Expansion priorities
 

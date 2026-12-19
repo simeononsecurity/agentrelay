@@ -1,5 +1,10 @@
-FROM ghcr.io/anomalyco/opencode:2.0.24@sha256:9500f3474188a4b89e165c65fada370dbde5e038cc3b751ed5dcbd27d7620315
+FROM ghcr.io/anomalyco/opencode:2.6.4@sha256:a7cd119cf3188e9ef6644515f45feed443798af5eca1e2b6c5f78c07147f6779
 
-RUN apk add --no-cache python3 \
+RUN apk upgrade --no-cache \
+    && apk add --no-cache python3 coreutils oils-for-unix-binsh findutils grep sed gawk tar gzip \
+    && (apk add --no-cache 'sqlite-libs>=3.54.1-r1' || \
+        apk add --no-cache -X https://cdn.alpinelinux.org/edge/main 'sqlite-libs=3.55.0-r0') \
     && ln -s /usr/bin/python3 /usr/local/bin/python \
+    && apk del --no-cache busybox ssl_client \
+    && test ! -x /bin/busybox \
     && opencode --version

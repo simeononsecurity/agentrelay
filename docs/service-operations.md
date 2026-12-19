@@ -65,7 +65,9 @@ Call `watch_job` with a job ID and a progress callback or MCP progress token. Th
 
 Progress notifications contain the status, position among waiting jobs visible to the caller in the workspace, selected endpoint and model, routing reason, and check outcomes as they become available. Scheduling limits and worker capabilities affect which job starts next.
 
-Progress works over stdio. For HTTP, set `stream_progress = true` in `[remote]` and connect with a Streamable HTTP client supporting server-sent events. Keep using `get_job_status` or `wait_for_job` for JSON-only clients.
+Progress works over stdio. For HTTP, set `stream_progress = true` in `[remote]` and connect with a Streamable HTTP client supporting server-sent events. JSON-only clients get the same snapshot with `get_job_progress`. Snapshots include cancellation, failure class, patch presence and artifact expiry. Use `get_job_status` for the full result. The final response from `watch_job` also includes full job details.
+
+If a workspace submission times out, call `find_submission` with the original workspace and request ID under the same identity. See [recovery examples](release-0.4.md).
 
 ## OIDC access and job ownership
 

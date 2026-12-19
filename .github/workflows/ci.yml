@@ -79,7 +79,7 @@ jobs:
         run: uv sync --locked
       - name: Build the sandbox and protected-check fixture
         run: |
-          docker build --file Dockerfile.sandbox --tag agentrelay-sandbox:2.0.24 .
+          docker build --file Dockerfile.sandbox --tag agentrelay-sandbox:2.6.4 .
           docker build --tag agentrelay-protected-smoke:local tests/fixtures/protected
       - name: Test sandboxed inference, protected checks, and combined patches
         env:

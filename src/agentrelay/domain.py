@@ -171,6 +171,27 @@ class JobsPage(BaseModel):
     next_before: JobId | None = None
 
 
+class JobProgress(BaseModel):
+    """A bounded status view without user text, paths, errors or check logs."""
+
+    status: Status
+    queue_position: int | None
+    endpoint: Name | None
+    model: ModelId | None
+    routing_reason: RouteReason | None
+    checks: dict[Name, str]
+    protected_checks: dict[Name, Comparison]
+    failure_kind: FailureKind | None
+    cancel_requested: bool
+    has_patch: bool
+    artifact_expired: bool
+
+
+class SubmissionLookup(BaseModel):
+    job_id: JobId | None
+    batch_id: JobId | None
+
+
 class Patch(BaseModel):
     id: JobId
     commit: str

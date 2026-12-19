@@ -138,7 +138,7 @@ class InferenceFixture(BaseHTTPRequestHandler):
 
 @pytest.mark.parametrize("protected", [False, True])
 def test_mcp_runs_open_code_and_attaches_isolated_check_results(tmp_path, monkeypatch, protected):
-    image = "agentrelay-sandbox:2.0.24"
+    image = "agentrelay-sandbox:2.6.4"
     if protected:
         image = os.environ.get("AGENTRELAY_PROTECTED_SMOKE_IMAGE")
         if not image:

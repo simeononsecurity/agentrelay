@@ -45,7 +45,7 @@ context_tokens = 32768
 # in each workspace that permits it. Proposal mode requires a check.
 #
 # [sandbox]
-# image = "agentrelay-sandbox:2.0.24"
+# image = "agentrelay-sandbox:2.6.4"
 # cpus = 2
 # memory_mb = 2048
 # pids = 128

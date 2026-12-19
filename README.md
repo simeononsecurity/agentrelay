@@ -2,7 +2,7 @@
 
 Delegate coding jobs to multiple AI endpoints through MCP. Run jobs in parallel, review Git patches, and rerun protected checks before applying a combined change.
 
-[Quick start](#quick-start) · [Demos](#demos) · [MCP tools](#mcp-tools) · [Docker service](docs/mcp-container.md) · [Release notes](docs/release-0.3.md)
+[Quick start](#quick-start) · [Demos](#demos) · [MCP tools](#mcp-tools) · [Docker service](docs/mcp-container.md) · [Release notes](docs/release-0.4.md)
 
 ## Demos
 
@@ -118,11 +118,16 @@ flowchart LR
 | --- | --- |
 | Find a route | `list_allowed_workspaces`, `list_inference_models`, `check_inference_endpoint` |
 | Delegate a coding job | `submit_workspace_job`, `wait_for_job`, `get_job_patch` |
+| Follow progress | `get_job_progress` for polling, `watch_job` for live updates |
+| Recover a lost reply | `find_submission` with the original workspace and request ID |
+| Manage jobs | `list_recent_jobs`, `cancel_agent_job` |
 | Manage a batch | `submit_job_batch`, `get_job_batch_status`, `submit_combined_patch_verification` |
 | Inspect routing and usage | `get_job_status`, `get_endpoint_scorecards`, `get_workspace_budget` |
 | Compare models | `submit_evaluation_batch`, `get_evaluation_results` |
 
-Use a stable `request_id` for safe submission retries. See the [complete tool list, aliases, and authenticated HTTP setup](docs/release-0.2.md).
+Use a stable `request_id` for safe submission retries. For local text-only prompts, use `submit_text_completion` over stdio.
+
+Add `--canonical-only` after `mcp` or `mcp-http` to advertise 20 tools. The default retains 13 compatibility aliases. [Setup and recovery examples](docs/release-0.4.md)
 
 ## Data boundaries
 
@@ -138,6 +143,8 @@ Use a stable `request_id` for safe submission retries. See the [complete tool li
 | [Service operations](docs/service-operations.md) | Configure health probes, live progress, OIDC, and distributed workers. |
 | [OpenCode setup](docs/opencode.md) | Build the sandbox image and run repository or protected checks. |
 | [Batches and scorecards](docs/batches-and-scorecards.md) | Compare routes, review overlaps, and read benchmark results. |
+| [0.4 release notes](docs/release-0.4.md) | Recover submissions, poll progress and match provider model IDs. |
+| [Research and compatibility](docs/research-0.4.md) | Compare MCP behavior, provider conventions and security checks. |
 | [0.3 release notes](docs/release-0.3.md) | Review service and worker changes and plan an upgrade. |
 | [0.2 release guide](docs/release-0.2.md) | Combine patches, configure budgets and retention, or enable remote MCP. |
 | [Architecture](docs/architecture.md) | Review components, design decisions, and the LocalAgents comparison. |

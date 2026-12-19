@@ -1,17 +1,9 @@
-name: MCP service image
+name: Security scans and MCP service image
 
 on:
   pull_request:
-    paths:
-      - .github/workflows/mcp-image.yml
-      - Dockerfile.mcp
-      - Dockerfile.mcp.dockerignore
-      - README.md
-      - pyproject.toml
-      - uv.lock
-      - src/agentrelay/**
-      - tests/test_mcp_container.py
-      - tests/test_integration.py
+  schedule:
+    - cron: "23 7 * * 1"
   push:
     branches: [main]
     tags: ["v*"]
@@ -26,14 +18,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
   cancel-in-progress: true
 
 jobs:
   verify:
-    name: Smoke test (${{ matrix.platform }})
+    name: Vulnerabilities, secrets and MCP smoke test (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -53,8 +45,43 @@ jobs:
           require-checksums: true
           enable-cache: false
           python-version: "3.13"
+      - &install-trivy
+        name: Install checksum-verified Trivy
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64)
+              arch=64bit
+              digest=c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+              ;;
+            aarch64)
+              arch=ARM64
+              digest=fd74c0251b136a68532f1cdbe38c3a52c2da1b4f11b0b81f643babfbc36ca595
+              ;;
+            *) exit 1 ;;
+          esac
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 -o trivy.tar.gz \
+            "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-$arch.tar.gz"
+          echo "$digest  trivy.tar.gz" | sha256sum --check -
+          tar -xzf trivy.tar.gz trivy
+          ./trivy --version
+      - name: Scan tracked source, secrets and locked dependencies including development
+        run: |
+          "$RUNNER_TEMP/trivy" fs --scanners vuln,secret --include-dev-deps \
+            --exit-code 1 --no-progress --skip-dirs .git .
       - name: Build the MCP service image
         run: docker build --file Dockerfile.mcp --tag agentrelay-mcp:smoke .
+      - name: Scan the MCP service image
+        run: |
+          "$RUNNER_TEMP/trivy" image --image-src docker --scanners vuln,secret \
+            --exit-code 1 --no-progress agentrelay-mcp:smoke
+      - name: Build and scan the OpenCode sandbox
+        run: |
+          docker build --file Dockerfile.sandbox --tag agentrelay-sandbox:scan .
+          "$RUNNER_TEMP/trivy" image --image-src docker --scanners vuln,secret \
+            --exit-code 1 --no-progress agentrelay-sandbox:scan
       - name: Test authenticated MCP and the shared worker queue
         env:
           AGENTRELAY_MCP_SMOKE_IMAGE: agentrelay-mcp:smoke
@@ -62,7 +89,7 @@ jobs:
 
   publish:
     name: Publish to GHCR
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     needs: verify
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -108,21 +135,34 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Push the tested release or development image
+      - *install-trivy
+      - name: Stage the multi-platform image by digest
         id: publish
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: Dockerfile.mcp
           platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.tag.outputs.ref }}
+          outputs: type=image,name=${{ steps.tag.outputs.image }},push-by-digest=true,name-canonical=true,push=true
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ steps.tag.outputs.revision }}
             org.opencontainers.image.version=${{ steps.tag.outputs.version }}
           sbom: true
           provenance: mode=max
+      - name: Scan the exact registry digest before assigning tags
+        env:
+          IMAGE: ${{ steps.tag.outputs.image }}
+          IMAGE_DIGEST: ${{ steps.publish.outputs.digest }}
+          REF: ${{ steps.tag.outputs.ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for platform in linux/amd64 linux/arm64; do
+            "$RUNNER_TEMP/trivy" image --image-src remote --platform "$platform" \
+              --scanners vuln,secret --exit-code 1 --no-progress "$IMAGE@$IMAGE_DIGEST"
+          done
+          docker buildx imagetools create --tag "$REF" "$IMAGE@$IMAGE_DIGEST"
       - name: Update latest for the highest stable tag
         if: steps.tag.outputs.release == 'true'
         env:

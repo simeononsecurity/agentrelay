@@ -19,7 +19,9 @@ Use the version tag or registry digest for deployments. GitHub Packages manages 
 
 Release tags need to point to a commit containing the publishing workflow.
 
-To retry publishing an existing tag with the current workflow, run **MCP service image** from the Actions tab on `main` and enter the tag. Both smoke tests and image builds use the tagged source.
+The **Security scans and MCP service image** workflow checks source, locked dependencies including development packages, and both runtime images for vulnerabilities and secrets. Pull requests and Monday runs only verify. Publishing stages a multi-platform MCP image by digest. Trivy checks both platforms again before any version or development tag moves. A finding or scanner failure stops publication.
+
+To retry publishing an existing tag, run the workflow from the Actions tab on `main` and enter the tag. Both smoke tests and image builds use the tagged source.
 
 To try the image before publishing, run `docker build -f Dockerfile.mcp -t agentrelay-mcp:local .` and use `agentrelay-mcp:local` in the run command.
 

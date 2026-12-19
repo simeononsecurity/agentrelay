@@ -361,7 +361,8 @@ def test_submission_idempotency_cancel_and_recovery(tmp_path):
     assert relay.store.jobs(1, first_page.next_before, None).jobs[0].id == job.id
 
 
-def test_mcp_stdio_structured_tool_round_trip(tmp_path):
+@pytest.mark.parametrize("compact", [False, True])
+def test_mcp_stdio_structured_tool_round_trip(tmp_path, compact):
     config = tmp_path / "agentrelay.toml"
     config.write_text("""
 [endpoints.local]
@@ -372,12 +373,20 @@ base_url = "http://127.0.0.1:8080/v1"
     async def case():
         params = StdioServerParameters(
             command=sys.executable,
-            args=["-m", "agentrelay.cli", "--config", str(config), "mcp"],
+            args=["-m", "agentrelay.cli", "--config", str(config), "mcp"]
+            + (["--canonical-only"] if compact else []),
         )
         async with stdio_client(params) as (read, write), ClientSession(read, write) as mcp:
             await mcp.initialize()
             tools = {tool.name: tool for tool in (await mcp.list_tools()).tools}
-            assert tools["run_agent"].outputSchema is not None
+            assert all(tool.title and tool.outputSchema for tool in tools.values())
+            assert {"get_job_progress", "find_submission", "submit_workspace_job"} <= tools.keys()
+            assert ("run_agent" in tools) is not compact
+            assert tools["get_job_progress"].annotations.readOnlyHint
+            if compact:
+                assert (await mcp.call_tool("list_models", {})).isError
+                assert not (await mcp.call_tool("list_inference_models", {})).isError
+                return
             assert tools["job_status"].annotations.readOnlyHint
             route_list = await mcp.call_tool("list_models", {})
             assert not route_list.isError
@@ -393,6 +402,43 @@ base_url = "http://127.0.0.1:8080/v1"
             assert cancelled.structuredContent["status"] == "cancelled"
             invalid = await mcp.call_tool("job_status", {"job_id": "bad"})
             assert invalid.isError
+
+    asyncio.run(case())
+
+
+def test_progress_omits_job_artifacts_and_logs(tmp_path, repo):
+    from agentrelay.domain import CheckResult
+    from agentrelay.mcp_server import create_server
+
+    relay = setup(tmp_path, repo)
+    server = create_server(relay)
+
+    async def case():
+        lookup = {"workspace": "code", "request_id": "recover-1"}
+        _, issued = await server.call_tool("submit_workspace_job", {**lookup, "task": "PRIVATE"})
+        _, found = await server.call_tool("find_submission", lookup)
+        assert found == {"job_id": issued["id"], "batch_id": None}
+        job = {"job_id": issued["id"]}
+        _, pending = await server.call_tool("get_job_progress", job)
+        assert pending["queue_position"] == 1
+        assert relay.store.claim(issued["id"], "one", "fixture")
+        relay.store.finish(
+            issued["id"],
+            "failed",
+            Usage(),
+            failure_kind="verification",
+            result="PRIVATE",
+            error="PRIVATE",
+            paths=["PRIVATE"],
+            patch="PRIVATE",
+            checks=[CheckResult(name="unit", outcome="failed", exit_code=1, output="PRIVATE")],
+        )
+        content, report = await server.call_tool("get_job_progress", job)
+        assert report["failure_kind"] == "verification"
+        assert report["has_patch"] and report["queue_position"] is None
+        assert report["checks"] == {"unit": "failed"}
+        assert "PRIVATE" not in repr((content, report))
+        assert len(relay.store.jobs(10, None, None).jobs) == 1
 
     asyncio.run(case())
 

@@ -4,17 +4,17 @@ The OpenCode runner is opt-in. The built-in runner remains the default. Run the 
 
 ## Set up the image and workspace
 
-From the repository root, build the local image. The recipe uses the pinned official OpenCode 2.0.24 image and adds Python for the runner and checks.
+From the repository root, build the local image. The recipe uses the pinned official OpenCode 2.6.4 image and adds Python for the runner and checks.
 
 ```sh
-docker build -f Dockerfile.sandbox -t agentrelay-sandbox:2.0.24 .
+docker build -f Dockerfile.sandbox -t agentrelay-sandbox:2.6.4 .
 ```
 
 Set `[sandbox]` once and opt in each workspace. The following example permits OpenCode proposals for a Python repository with offline tests.
 
 ```toml
 [sandbox]
-image = "agentrelay-sandbox:2.0.24"
+image = "agentrelay-sandbox:2.6.4"
 cpus = 2
 memory_mb = 2048
 pids = 128
