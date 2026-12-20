@@ -3,7 +3,7 @@ import time
 from typing import TYPE_CHECKING
 
 from .batches import BatchRequest
-from .domain import JobRequest
+from .domain import Assignment, JobRequest
 from .store import payload_digest
 
 if TYPE_CHECKING:
@@ -41,6 +41,9 @@ def expire_payloads(store: "Store", settings: "Settings", now: float | None = No
             ).fetchall()
             for row in rows:
                 request = JobRequest.model_validate_json(row["request"])
+                metadata = (
+                    Assignment(profile=request.assignment.profile) if request.assignment else None
+                )
                 checks = json.loads(row["checks"])
                 protected = json.loads(row["protected_checks"])
                 for check in checks:
@@ -56,7 +59,7 @@ def expire_payloads(store: "Store", settings: "Settings", now: float | None = No
                     """,
                     (
                         request.model_copy(
-                            update={"task": EXPIRED, "assignment": None}
+                            update={"task": EXPIRED, "assignment": metadata}
                         ).model_dump_json(
                             exclude={"purpose"}
                             if "purpose" not in request.model_fields_set

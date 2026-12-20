@@ -23,6 +23,11 @@ def calculate(values: list[float]) -> dict:
     if len(values) > 1:
         result["slope_per_index"] = statistics.linear_regression(range(len(values)), values).slope
         result["quartiles"] = statistics.quantiles(values, method="inclusive")
+        q1, _, q3 = result["quartiles"]
+        margin = 1.5 * (q3 - q1)
+        low, high = q1 - margin, q3 + margin
+        result["outlier_fences_1_5_iqr"] = [low, high]
+        result["outlier_count_1_5_iqr"] = sum(x < low or x > high for x in values)
     return result
 
 

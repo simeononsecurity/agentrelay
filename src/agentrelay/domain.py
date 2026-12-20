@@ -22,6 +22,8 @@ RouteReason = Literal[
     "stable_order",
     "benchmark_pass_rate",
     "capacity_overflow",
+    "provider_backoff",
+    "gpu_contention",
 ]
 Status = Literal["queued", "running", "succeeded", "failed", "cancelled", "interrupted"]
 JobId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
@@ -105,6 +107,8 @@ class Usage(BaseModel):
 
 
 class JobSummary(BaseModel):
+    profile: Name | None = None
+    parent_job_id: JobId | None = None
     purpose: Purpose | None = None
     id: JobId
     status: Status
@@ -173,8 +177,6 @@ class RouteDecision(BaseModel):
 
 
 class JobDetail(JobSummary):
-    profile: Name | None = None
-    parent_job_id: JobId | None = None
     grant_id: JobId | None = None
     runner: Runner = "builtin"
     checks: list[CheckResult] = Field(default_factory=list)
@@ -241,7 +243,34 @@ class Patch(BaseModel):
     protected_checks: list[ProtectedCheckResult] = Field(default_factory=list)
 
 
+Admission = Literal["unknown", "busy", "unleased", "resident"]
+
+
+class ModelHealth(BaseModel):
+    samples: int = 0
+    successes: int = 0
+    transient_failures: int = 0
+    latest_at: float | None = None
+    average_run_s: float | None = None
+    pause_remaining_s: int = 0
+    advice: Literal[
+        "unknown",
+        "available",
+        "avoid",
+        "prefer",
+        "opt_in",
+        "scheduler_only",
+        "capacity",
+        "missing_credential",
+        "insufficient_evidence",
+    ] = "unknown"
+
+
 class RouteInfo(BaseModel):
+    gpu_admission: Admission = "unknown"
+    active: int = 0
+    pool_active: int | None = None
+    workspace_health: dict[Name, ModelHealth] = Field(default_factory=dict)
     pricing: ModelPricing = Field(default_factory=ModelPricing)
     selection: SelectionMode = "auto"
     guidance: str | None = None

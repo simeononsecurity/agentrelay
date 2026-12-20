@@ -40,6 +40,7 @@ from .domain import (
 )
 from .evidence import EvaluationReport, evaluation_report, submit_evaluation
 from .remote import audit, current_client
+from .routing import catalog_health
 from .scorecards import (
     ScorecardDays,
     ScorecardLimit,
@@ -73,6 +74,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         json_response=remote,
         instructions=(
             "Check list_allowed_workspaces and list_inference_models for scope and guidance. "
+            "Check workspace_health and gpu_admission first. Avoid busy or failing routes. "
             "Lower priority numbers win. Omit endpoint and model for automatic routing, "
             "or pin both to choose a specific approved route. "
             "Use submit_workspace_job, then get_job_status or wait_for_job. "
@@ -178,8 +180,12 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         endpoint: Name | None = None,
         offset: Annotated[int, Field(ge=0, le=3200)] = 0,
         limit: Annotated[int, Field(ge=1, le=100)] = 50,
+        workspace: Name | None = None,
     ) -> list[RouteInfo]:
-        """List routes and operator guidance. Lower priority numbers win among available routes.
+        """Check workspace_health and gpu_admission before routing. Avoid busy or failing routes.
+
+        Prefer proven alternatives or leave both pins unset. Unknown is not ready evidence.
+        Recent samples measure provider availability, not answer quality. Pins override advice.
 
         Compare pricing in USD microdollars per million tokens. Null means unknown.
         Reference prices are for comparison only. Explicit routes require an endpoint pin.
@@ -187,13 +193,20 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         Check workspace scope, overflow rules and context first.
         Increase offset to page through results.
         """
-        client = authorize("list_inference_models")
+        client = authorize(
+            "list_inference_models", workspace=workspace, scoped=workspace is not None
+        )
         routes = relay.model_catalog()
-        if client is not None:
-            endpoints = endpoints_for(client)
+        scopes = client.workspaces if client else relay.settings.workspaces.keys()
+        if workspace is not None:
+            if workspace not in scopes:
+                raise RelayError("unknown workspace")
+            scopes = [workspace]
+        if client is not None or workspace is not None:
+            endpoints = {n for w in scopes for n in relay.settings.workspaces[w].endpoints}
             overflow = {
                 (policy.endpoint, model)
-                for name in client.workspaces
+                for name in scopes
                 if (policy := relay.settings.workspaces[name].overflow)
                 for model in policy.models
             }
@@ -202,6 +215,10 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
                 for route in routes
                 if route.endpoint in endpoints or (route.endpoint, route.model) in overflow
             ]
+        # Assess before filtering so a fallback has the same advice on every page.
+        catalog_health(
+            relay.store, relay.settings, routes, {w: owner_for(client, w) for w in scopes}
+        )
         if endpoint is not None:
             routes = [route for route in routes if route.endpoint == endpoint]
         return routes[offset : offset + limit]
@@ -353,7 +370,8 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         Researcher sends public_query to the approved source. Document accepts document_text
         or pdf_base64. Analyst processes numeric values. Reviewer critiques review_text.
         Architect and reasoner use task alone. To continue, set assignment.parent_job_id,
-        reuse the same profile, purpose, endpoint and model. Attachments are not replayed.
+        reuse the profile and purpose. Automatic routes inherit the parent endpoint and model.
+        For opt-in routes pin both again. Attachments are not replayed.
         """
         client = authorize("submit_profile_job", workspace=workspace, scoped=True, right="submit")
         return await relay.submit(
@@ -568,7 +586,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         before: JobId | None = None,
         status: Status | None = None,
     ) -> JobsPage:
-        """List recent job summaries. Pass next_before as before to continue."""
+        """List recent jobs including profile and parent. Pass next_before as before to continue."""
         client = authorize("list_recent_jobs")
         return relay.store.jobs(
             limit,

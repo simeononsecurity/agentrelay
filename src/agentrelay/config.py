@@ -55,7 +55,22 @@ class ModelConfig(ModelPricing):
         )
 
 
+class GpuAdmission(StrictModel):
+    """Optional local Linux lease records. All configured GPU IDs are required."""
+
+    directory: str = Field(min_length=1, max_length=512)
+    gpu_ids: list[Annotated[int, Field(ge=0, le=1023)]] = Field(min_length=1, max_length=32)
+    runtime_id: Name
+
+    @model_validator(mode="after")
+    def check_lease_policy(self) -> "GpuAdmission":
+        if not Path(self.directory).is_absolute() or len(set(self.gpu_ids)) != len(self.gpu_ids):
+            raise ValueError("use an absolute lease directory and unique GPU IDs")
+        return self
+
+
 class Endpoint(StrictModel):
+    gpu_admission: GpuAdmission | None = None
     base_url: str = Field(max_length=2048)
     protocol: Literal["openai", "anthropic"] = "openai"
     key_env: EnvName | None = None
@@ -195,7 +210,15 @@ class Profile(StrictModel):
     instructions: str = Field(default="", max_length=1500)
 
 
+class ProviderBackoff(StrictModel):
+    fallback_endpoints: list[Name] = Field(min_length=1, max_length=32)
+    samples: int = Field(default=3, ge=2, le=20)
+    window_s: int = Field(default=86400, ge=60, le=604800)
+    pause_s: int = Field(default=3600, ge=10, le=86400)
+
+
 class Workspace(StrictModel):
+    provider_backoff: ProviderBackoff | None = None
     profiles: list[Name] = Field(default_factory=list, max_length=32)
     research_sources: list[Source] = Field(default_factory=list, max_length=2)
     allow_pdf: bool = False
@@ -249,6 +272,7 @@ class Workspace(StrictModel):
             or self.allow_pdf
             or self.allow_analysis
             or self.session_turns
+            or self.provider_backoff
         ):
             raise ValueError("agent profiles require a text-only workspace")
         for pattern in self.include + self.exclude:
@@ -361,6 +385,15 @@ class Settings(StrictModel):
                 raise ValueError(
                     f"workspace {name} has unknown endpoints: {', '.join(sorted(missing))}"
                 )
+            policy = workspace.provider_backoff
+            if policy:
+                if policy.pause_s > policy.window_s:
+                    raise ValueError("provider pause must fit the sample window")
+                if any(
+                    route not in workspace.endpoints or self.endpoints[route].selection != "auto"
+                    for route in policy.fallback_endpoints
+                ):
+                    raise ValueError("provider backoff requires allowed automatic endpoints")
             self.check_overflow(workspace)
         return self
 
@@ -412,6 +445,8 @@ class Settings(StrictModel):
         if policy["sandbox"] is None:
             del policy["sandbox"]
         for endpoint in policy["endpoints"].values():
+            if endpoint["gpu_admission"] is None:
+                del endpoint["gpu_admission"]
             if endpoint["selection"] == "auto":
                 del endpoint["selection"]
             if not endpoint["openai_stream_usage"]:
@@ -427,6 +462,7 @@ class Settings(StrictModel):
             for key in (
                 "profiles",
                 "session_turns",
+                "provider_backoff",
                 "research_sources",
                 "allow_pdf",
                 "allow_analysis",

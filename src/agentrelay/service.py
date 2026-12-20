@@ -152,6 +152,10 @@ class Relay:
         )
 
     async def submit(self, request: JobRequest, *, owner: str | None = None) -> JobDetail:
+        if request.assignment:
+            from .profiles import history, inherit_route, validate
+
+            request = inherit_route(self.store, self.settings, request, owner)
         existing = self.store.existing(request, owner=owner)
         if existing is not None:
             return self.store.job(existing)
@@ -159,8 +163,6 @@ class Relay:
             raise RelayError("no configured route matches; check model, endpoint and workspace")
         commit = None
         if request.assignment:
-            from .profiles import history, validate
-
             validate(self.settings, request)
             history(self.store, self.settings, request, owner)
         if request.grant_id:

@@ -1,16 +1,163 @@
 from collections.abc import Mapping
 from typing import NamedTuple
 
-from .config import Pool
+from .admission import gpu_admission
+from .config import Pool, ProviderBackoff, Settings
 from .domain import (
     EvidenceSample,
     JobRequest,
+    ModelHealth,
     RouteCandidate,
     RouteDecision,
+    RouteInfo,
     RouteReason,
     RouteState,
 )
 from .service import Route
+from .store import Store
+
+
+class Health(NamedTuple):
+    paused: set[tuple[str, str]]
+    proven: set[tuple[str, str]]
+    stats: dict[tuple[str, str], ModelHealth]
+    busy: set[str]
+
+
+def route_health(
+    store: Store,
+    workspace: str,
+    owner: str | None,
+    policy: ProviderBackoff | None,
+    *,
+    text_only: bool = True,
+) -> Health:
+    """Compare recent provider availability for one caller, never tasks or answer quality."""
+    samples = policy.samples if policy else 3
+    window = policy.window_s if policy else 86400
+    with store.connect() as conn:
+        now = store.database_now(conn)
+        rows = conn.execute(
+            """
+            WITH ranked AS (
+                SELECT endpoint,model,status,error,finished_at,started_at,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY endpoint,model ORDER BY finished_at DESC,id DESC
+                       ) AS n
+                FROM jobs WHERE workspace=? AND owner IS NOT DISTINCT FROM ?
+                    AND (mode='complete')=? AND mode<>'combine' AND finished_at BETWEEN ? AND ?
+                    AND (status='succeeded' OR (status='failed' AND failure_kind='provider'))
+            )
+            SELECT endpoint,model,status,error,finished_at,started_at FROM ranked WHERE n<=?
+        """,
+            (workspace, owner, text_only, now - window, now, samples),
+        ).fetchall()
+    results = {}
+    for endpoint, model, status, error, finished, started in rows:
+        key = endpoint, model
+        results.setdefault(key, []).append((status, error, finished, started))
+    health = Health(set(), set(), {}, set())
+    for key, group in results.items():
+        elapsed = [max(end - start, 0) for _, _, end, start in group if start is not None]
+        latest = max(t for _, _, t, _ in group)
+        stats = ModelHealth(
+            samples=len(group),
+            successes=sum(s == "succeeded" for s, _, _, _ in group),
+            transient_failures=sum(s == "failed" and transient_error(e) for s, e, _, _ in group),
+            latest_at=latest,
+            average_run_s=round(sum(elapsed) / len(elapsed), 2) if elapsed else None,
+        )
+        health.stats[key] = stats
+        if len(group) < samples:
+            stats.advice = "insufficient_evidence"
+            continue
+        if stats.successes == samples:
+            stats.advice = "available"
+            if policy and key[0] in policy.fallback_endpoints:
+                health.proven.add(key)
+        if stats.transient_failures == samples:
+            stats.advice = "avoid"
+            if policy and latest + policy.pause_s > now:
+                health.paused.add(key)
+                stats.pause_remaining_s = max(1, int(latest + policy.pause_s - now))
+    return health
+
+
+def catalog_health(
+    store: Store, settings: Settings, routes: list[RouteInfo], owners: Mapping[str, str | None]
+) -> None:
+    """Expose aggregate capacity and caller-visible history only, without inference."""
+    from collections import Counter
+
+    active = Counter(endpoint for endpoint, _ in store.running_load() if endpoint)
+    admissions = {
+        name: gpu_admission(settings.endpoints[name].gpu_admission)
+        for name in {row.endpoint for row in routes}
+    }
+    for row in routes:
+        row.gpu_admission = admissions[row.endpoint]
+        row.active = active[row.endpoint]
+        if row.pool:
+            row.pool_active = sum(
+                active[n] for n, e in settings.endpoints.items() if e.pool == row.pool
+            )
+    for name, owner in owners.items():
+        workspace = settings.workspaces[name]
+        visible = [
+            r
+            for r in routes
+            if r.endpoint in workspace.endpoints
+            or (
+                workspace.overflow
+                and workspace.overflow.endpoint == r.endpoint
+                and r.model in workspace.overflow.models
+            )
+        ]
+        if not visible:
+            continue
+        health = route_health(
+            store, name, owner, workspace.provider_backoff, text_only=workspace.text_only
+        )
+        avoiding = any(
+            r.selection == "auto"
+            and (r.gpu_admission == "busy" or (r.endpoint, r.model) in health.paused)
+            for r in visible
+        )
+        for row in visible:
+            key = row.endpoint, row.model
+            metrics = health.stats.get(key, ModelHealth())
+            if row.selection == "explicit":
+                metrics.advice = "opt_in"
+            elif row.selection == "overflow":
+                metrics.advice = "scheduler_only"
+            elif not row.credential_ready:
+                metrics.advice = "missing_credential"
+            elif row.gpu_admission == "busy" or key in health.paused:
+                metrics.advice = "avoid"
+            elif row.active >= row.capacity or (
+                row.pool_active is not None and row.pool_active >= row.pool_capacity
+            ):
+                metrics.advice = "capacity"
+            elif avoiding and key in health.proven:
+                metrics.advice = "prefer"
+            row.workspace_health[name] = metrics
+
+
+def transient_error(error: str | None) -> bool:
+    # Exclude bad input, context limits, invalid model responses and configuration failures.
+    return bool(
+        error
+        and error.startswith(
+            (
+                "endpoint request failed or timed out",
+                "endpoint request timed out",
+                "endpoint transport failed",
+                "endpoint returned HTTP 5",
+                "endpoint returned HTTP 408;",
+                "endpoint returned HTTP 429;",
+            )
+        )
+    )
 
 
 class Selection(NamedTuple):
@@ -31,6 +178,7 @@ def select_route(
     evidence: Mapping[tuple[str, str], EvidenceSample] | None = None,
     min_samples: int = 3,
     overflow: list[Route] | None = None,
+    health: Health | None = None,
 ) -> Selection:
     groups: dict[str, list[Route]] = {}
     for route in routes:
@@ -131,7 +279,34 @@ def select_route(
             else:
                 compared = []
     reason: RouteReason
-    if request.endpoint is not None:
+    changed = busy = False
+    if health and request.mode == "complete" and not request.endpoint and not request.model:
+        # The short endpoint cooldown can otherwise push the next job to an unproven route.
+        paused = (chosen.endpoint, chosen.model) in health.paused or any(
+            c.state == "cooldown"
+            and c.priority < first.priority
+            and (c.endpoint, c.model) in health.paused
+            for c in candidates
+        )
+        busy = chosen.endpoint in health.busy
+        if paused or busy:
+            for alternative, _ in available:
+                key = alternative.endpoint, alternative.model
+                if (
+                    key in health.proven
+                    and alternative.config.selection == "auto"
+                    and alternative.endpoint not in health.busy
+                ):
+                    changed = alternative != chosen
+                    chosen = alternative
+                    break
+    if changed:
+        reason = "gpu_contention" if busy else "provider_backoff"
+        candidates = [
+            c.model_copy(update={"model": chosen.model}) if c.endpoint == chosen.endpoint else c
+            for c in candidates
+        ]
+    elif request.endpoint is not None:
         reason = "endpoint_pinned"
     elif compared:
         reason = "benchmark_pass_rate"

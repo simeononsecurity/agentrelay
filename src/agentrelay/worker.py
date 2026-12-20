@@ -13,12 +13,13 @@ import httpx
 from pydantic import ValidationError
 
 from . import grants, profiles
+from .admission import gpu_admission
 from .combined import combine
 from .controls import BudgetExceeded, BudgetMeter
 from .domain import CheckResult, EvidenceSample, JobRequest, ProtectedCheckResult, RelayError, Usage
 from .evidence import case_key, samples
 from .providers import Provider, ProviderError, ToolCall
-from .routing import select_route
+from .routing import route_health, select_route
 from .sandbox import SandboxError, run_opencode
 from .service import Relay, Route
 from .stream_usage import record_usage
@@ -140,6 +141,7 @@ class Worker:
             config = self.settings.endpoints.get(endpoint)
             if config and config.pool:
                 occupied_pools[config.pool] += count
+        health_by_owner = {}
         for row in self.store.pending():
             job_id = row["id"]
             if row["fingerprint"] != self.relay.fingerprint:
@@ -221,6 +223,25 @@ class Worker:
                         Route(overflow.endpoint, model, config, config.models[model])
                         for model in overflow.models
                     ]
+                health = None
+                if (
+                    workspace
+                    and workspace.provider_backoff
+                    and request.mode == "complete"
+                    and request.endpoint is None
+                    and request.model is None
+                ):
+                    scope = (request.workspace, row["owner"])
+                    if scope not in health_by_owner:
+                        health_by_owner[scope] = route_health(
+                            self.store, request.workspace, row["owner"], workspace.provider_backoff
+                        )
+                        health_by_owner[scope].busy.update(
+                            name
+                            for name in workspace.endpoints
+                            if gpu_admission(self.settings.endpoints[name].gpu_admission) == "busy"
+                        )
+                    health = health_by_owner[scope]
                 route, decision, has_credential = select_route(
                     request,
                     routes,
@@ -232,6 +253,7 @@ class Worker:
                     evidence=measured,
                     min_samples=policy.min_samples if policy else 3,
                     overflow=extra,
+                    health=health,
                 )
                 if not has_credential:
                     if not self.store.distributed:

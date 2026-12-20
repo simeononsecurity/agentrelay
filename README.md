@@ -123,6 +123,7 @@ flowchart LR
 
 | Task | Tools |
 | --- | --- |
+| [Check load and recent failures](docs/profiles.md#health-before-routing) | `list_inference_models` with a workspace. Inspect `gpu_admission` and `workspace_health`. |
 | Find a route | `list_allowed_workspaces`, `list_inference_models`, `check_inference_endpoint` |
 | Choose a role and delegate | `list_agent_profiles`, `submit_profile_job` |
 | Inspect a temporary repository | `get_repository_grant`, then `submit_workspace_job` with `grant_id` |

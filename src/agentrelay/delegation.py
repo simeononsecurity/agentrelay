@@ -33,6 +33,8 @@ class DelegationReport(BaseModel):
     work_jobs: int = 0
     work_succeeded: int = 0
     work_by_mode: dict[str, int] = Field(default_factory=dict)
+    work_by_profile: dict[str, int] = Field(default_factory=dict)
+    tests_by_profile: dict[str, int] = Field(default_factory=dict)
     test_jobs: int = 0
     unclassified_jobs: int = 0
     skipped_by_reason: dict[str, int] = Field(default_factory=dict)
@@ -84,16 +86,23 @@ def delegation_report(
         owner_sql = " AND owner IS NOT DISTINCT FROM ?" if identity else ""
         rows = conn.execute(
             "SELECT mode,status,json_extract(request, '$.purpose') AS purpose,"
-            "json_extract(request, '$.evaluation') IS NOT NULL AS evaluation,COUNT(*) "
+            "json_extract(request, '$.evaluation') IS NOT NULL AS evaluation,"
+            "json_extract(request, '$.assignment.profile'),COUNT(*) "
             "FROM jobs WHERE workspace=? AND submitted_at BETWEEN ? AND ? "
-            "AND mode <> 'combine'" + owner_sql + " GROUP BY 1,2,3,4",
+            "AND mode <> 'combine'" + owner_sql + " GROUP BY 1,2,3,4,5",
             (workspace, start, end, *([owner] if identity else [])),
         ).fetchall()
-        for mode, status, purpose, evaluation, count in rows:
+        for mode, status, purpose, evaluation, profile, count in rows:
             if evaluation or purpose == "test":
                 result.test_jobs += count
+                if profile:
+                    result.tests_by_profile[profile] = (
+                        result.tests_by_profile.get(profile, 0) + count
+                    )
             elif purpose == "work":
                 result.work_jobs += count
+                if profile:
+                    result.work_by_profile[profile] = result.work_by_profile.get(profile, 0) + count
                 result.work_succeeded += count if status == "succeeded" else 0
                 result.work_by_mode[mode] = result.work_by_mode.get(mode, 0) + count
             else:

@@ -67,6 +67,9 @@ results after the configured period, excluding external logs and backups.
   `workspace_mismatch` or `privacy_restriction`. Use a text workspace for
   mismatches. Send no project names or task content. The audit stores a digest
   for retries. Unreported skips are unknown. Lookups never imply a skip.
+- Recent job summaries include the profile and parent job ID. Retention strips
+  parent links and supplied evidence while preserving profile names for counts.
+  The `work_by_profile` and `tests_by_profile` fields omit plain text jobs.
 - Call `get_delegation_report` with `workspace` and `days` (1 to 365, default 1).
   Count individual submitted jobs, including batch members, once per rolling
   window. Older unlabeled jobs are unclassified. Jobs follow normal visibility.

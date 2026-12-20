@@ -1,6 +1,7 @@
 """Server-defined roles with workspace-scoped inputs and private, linked turns."""
 
 import json
+import re
 
 from pydantic import BaseModel
 
@@ -9,6 +10,8 @@ from .config import Name, Role, Settings, Source
 from .domain import JobRequest, RelayError
 from .store import Store
 
+SOURCE_SECTION = "\n\nRetrieved sources\n"
+
 GUIDES = {
     "architect": "Compare designs, constraints, tradeoffs, failure modes and a validation plan.",
     "reasoner": "Solve the requested problem. State assumptions, key evidence and uncertainty.",
@@ -16,10 +19,12 @@ GUIDES = {
     "unsupported claims. Recommend concrete corrections and verification steps.",
     "document": "Analyze only the supplied document or prior discussion. Quote supporting passages "
     "and flag missing evidence. Never claim access to omitted pages or images.",
-    "researcher": "Synthesize supplied public search records. Cite supporting records by [number]. "
-    "Distinguish metadata and snippets from full papers. Identify evidence gaps.",
-    "analyst": "Interpret the Python calculations. Report units, outliers, limitations and "
-    "uncertainty. Never invent missing raw observations.",
+    "researcher": "Use only the supplied records. The main or first record is [1]. "
+    "Cite claims with the exact bracketed record number. Never infer facts from a title. "
+    "If the supplied excerpts do not establish an answer, say so. No full papers are supplied.",
+    "analyst": "Use the Python results to answer only the statistics requested. "
+    "Respect the requested length. Do not invent units or raw data. Only discuss outliers "
+    "if requested, using the supplied 1.5 IQR count and fences.",
 }
 
 
@@ -89,6 +94,33 @@ def validate(settings: Settings, request: JobRequest) -> Role:
     raise RelayError("inputs do not match profile permissions or required fields")
 
 
+def inherit_route(
+    store: Store, settings: Settings, request: JobRequest, owner: str | None
+) -> JobRequest:
+    """Resolve missing pins privately before idempotency checks. History authorizes replay."""
+    a = request.assignment
+    if not a or not a.parent_job_id or (request.endpoint is not None and request.model is not None):
+        return request
+    with store.connect() as conn:
+        row = conn.execute(
+            "SELECT endpoint, model FROM jobs WHERE id=? AND workspace=? "
+            "AND owner IS NOT DISTINCT FROM ? AND status='succeeded' AND mode='complete'",
+            (a.parent_job_id, request.workspace, owner),
+        ).fetchone()
+    unavailable = "session unavailable, expired, or outside the selected profile and route"
+    if not row or not row["endpoint"] or not row["model"]:
+        raise RelayError(unavailable)
+    endpoint = settings.endpoints.get(row["endpoint"])
+    if (
+        not endpoint
+        or endpoint.selection != "auto"
+        or request.endpoint not in {None, row["endpoint"]}
+        or request.model not in {None, row["model"]}
+    ):
+        raise RelayError(unavailable)
+    return request.model_copy(update={"endpoint": row["endpoint"], "model": row["model"]})
+
+
 def history(
     store: Store, settings: Settings, request: JobRequest, owner: str | None
 ) -> list[dict[str, str]]:
@@ -130,10 +162,14 @@ def history(
                 or prior.purpose != request.purpose
             ):
                 raise RelayError(unavailable)
-            size += len(prior.task) + len(row["result"])
+            answer = row["result"]
+            # Keep raw source excerpts out of subsequent assistant messages.
+            if prior.assignment.public_query:
+                answer = answer.rpartition(SOURCE_SECTION)[0] or answer
+            size += len(prior.task) + len(answer)
             if size > 48000:
                 raise RelayError("session exceeds 48000 characters; start a new session")
-            turns.append((prior.task, row["result"]))
+            turns.append((prior.task, answer))
             parent = prior.assignment.parent_job_id
     return [
         message
@@ -143,6 +179,11 @@ def history(
             {"role": "assistant", "content": answer},
         )
     ]
+
+
+def safe_excerpt(value: str) -> str:
+    """Keep retrieved text on a single line and inert in Markdown clients."""
+    return re.sub(r"([\\`*_$\[\]<>|~])", r"\\\1", " ".join(value.split()))
 
 
 async def prepare(
@@ -164,9 +205,12 @@ async def prepare(
     suffix = ""
     data = a.document_text or a.review_text
     if a.public_query:
-        data = await profile_tools.search(a.source, a.public_query)
-        suffix = "\n\nRetrieved sources\n" + "\n".join(
-            f"[{i}] {row['url']}" for i, row in enumerate(data, 1)
+        rows = await profile_tools.search(a.source, a.public_query)
+        data = {f"[{i}]": row for i, row in enumerate(rows, 1)}
+        suffix = SOURCE_SECTION + "\n".join(
+            f"{ref} {row['url']}\n    {safe_excerpt(row['title'])}\n"
+            f"    {safe_excerpt(row['excerpt']) or '(metadata only)'}"
+            for ref, row in data.items()
         )
     elif a.pdf_base64 or a.values:
         frame = {"values": a.values} if a.values else {"pdf_base64": a.pdf_base64}

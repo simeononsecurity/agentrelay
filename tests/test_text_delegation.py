@@ -218,6 +218,9 @@ def test_authenticated_isolation_and_purpose(tmp_path, monkeypatch):
                 }
                 review = await call(a, "submit_profile_job", **profile_args)
                 assert review["profile"] == "reviewer" and review["purpose"] == "test"
+                by_profile = await call(a, "get_delegation_report", workspace="general")
+                assert by_profile["tests_by_profile"] == {"reviewer": 1}
+                assert by_profile["work_by_profile"] == {}
             async with connect("bob") as b:
                 await denied(b, "get_job_status", job_id=review["id"])
                 for tool in (

@@ -273,3 +273,9 @@ def test_workers_match_capabilities_and_share_capacity(postgres, tmp_path):
         assert audit_history(second).entries[0].action == "verified"
 
     asyncio.run(asyncio.wait_for(verify(), 18))
+
+
+def test_postgres_backoff_evidence(postgres, tmp_path):
+    from test_provider_backoff import exercise_health, settings
+
+    exercise_health(postgres[0], Settings.model_validate(settings(tmp_path)))

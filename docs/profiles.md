@@ -91,20 +91,18 @@ Replace the `assignment` object and task to switch roles.
 {"profile": "reviewer", "review_text": "The sample proves demand will rise every month."}
 ```
 
-- **Research.** Only the explicit query (up to 256 characters) and fixed API parameters go to the selected public service. The model receives the task and retrieved metadata or snippets. The worker attaches retrieved links separately from model output. Search providers see the worker's network address. No redirects, user-supplied URLs or web crawling. Keep private details out of the query.
+- **Research.** Only the explicit query (up to 256 characters) and fixed API parameters go to the selected public service. The model receives the task and retrieved metadata or snippets. The worker numbers records before inference and attaches links, titles and available excerpts separately from model output. Verify each claim against its numbered record. Search providers see the worker's network address. No redirects, user-supplied URLs or web crawling. Keep private details out of the query.
 - **Document.** Supply up to 48,000 text characters or up to 2,800,000 base64 characters. PDFs need an extractable text layer of at most 48,000 characters. No OCR. Gateway body and model context limits still apply.
-- **Analysis.** Python computes count, sum, mean, median, range endpoints and population standard deviation. For two or more values, results include inclusive quartiles and linear slope per sample index. The model receives the statistics. The worker appends exact results. No arbitrary Python input.
+- **Analysis.** Python computes count, sum, mean, median, range endpoints and population standard deviation. For two or more values, results include inclusive quartiles, linear slope per sample index and an outlier count using fences 1.5 interquartile ranges beyond the outer quartiles. The model receives the statistics. The worker appends exact results. No arbitrary Python input.
 - **Privacy.** Requests, including supplied attachments, reside in the queue until retention expires. Exclude secrets. Retention covers stored job payloads, excluding provider logs and backups. Read source links as untrusted evidence.
 
 ## Continue a session
 
-Supply the last successful job ID as `assignment.parent_job_id`. Pin the exact endpoint and model from the prior result and reuse the profile, workspace, caller and purpose. Use a new request ID for each new turn. Branching from a previous successful job creates an independent continuation.
+Supply the last successful job ID as `assignment.parent_job_id`. Reuse the profile, workspace, caller and purpose. Automatic routes inherit the parent endpoint and model. Explicit routes require both pins again. Conflicting pins fail before submission. Use a new request ID for each new turn. Branching from a previous successful job creates an independent continuation.
 
 ```json
 {
   "workspace": "general",
-  "endpoint": "local",
-  "model": "local-coder",
   "task": "Which claim has the weakest evidence?",
   "assignment": {
     "profile": "researcher",
@@ -115,6 +113,46 @@ Supply the last successful job ID as `assignment.parent_job_id`. Pin the exact e
 ```
 
 History includes earlier questions and answers, without reattaching original documents, values or search snippets. Supply fresh role inputs for a new calculation or search. The configured limit counts prior turns, up to 12 and 48,000 characters total. Start fresh after expiry, a policy fingerprint change or the history limit. No prompt copies enter child requests.
+
+## Health before routing
+
+Use `list_inference_models` with the destination `workspace` for routing advice. Omitting the filter returns results for authorized workspaces. Inspect these fields before pinning a model.
+
+| Field | Meaning |
+| --- | --- |
+| `active`, `capacity`, `pool_active`, `pool_capacity` | Current aggregate relay load and configured concurrency. External GPU users are outside these counters. |
+| `gpu_admission` | Optional local observation. `busy` means another runtime holds a required GPU. `unleased` and `resident` describe leases only. `unknown` means there is no reliable observation. |
+| `workspace_health` | Recent caller-visible successes, transient failures, mean runtime, last completion time in Unix seconds and remaining pause seconds, keyed by workspace. |
+| `advice` | Favor `prefer` or `available`. Avoid `avoid`, `missing_credential` or `capacity`. Respect `opt_in` and `scheduler_only`. Treat `unknown` and `insufficient_evidence` as uncertainty. |
+
+Health uses the latest three provider outcomes in 24 hours by default, including tests. Backoff settings override this window. A health snapshot neither reserves a slot nor proves answer quality. The worker rechecks resource evidence at dispatch. Model discovery sends no inference requests. The static operator guidance expresses preference under normal conditions.
+
+A Linux worker and listener sharing the host PID namespace may read local JSON lease files. Enable only on endpoints with known fixed GPU requirements and a trusted, read-only directory. Leave unconfigured for remote hosts or isolated PID namespaces.
+
+```toml
+[endpoints.primary.gpu_admission]
+directory = "/run/example/leases"
+gpu_ids = [0, 1]
+runtime_id = "example-dual"
+```
+
+The operator writes `gpu-<id>.json` with `gpu_id`, `owner_pid`, `owner_start_ticks` (Linux process start ticks) and `runtime_id`. AgentRelay ignores stale owners and rejects symlinks. The catalog omits paths, PIDs and runtime names. A busy observation permits early selection of a proven alternative under the policy below, with reason `gpu_contention`. Unknown admission leaves history-based selection unchanged.
+
+## Routing around repeated failures
+
+An optional text workspace policy changes automatic selection for new jobs. Supply an approved automatic endpoint in the same workspace. For example, with automatic endpoints named `primary` and `backup`, add this table.
+
+```toml
+[workspaces.general.provider_backoff]
+fallback_endpoints = ["backup"]
+samples = 3
+window_s = 86400
+pause_s = 3600
+```
+
+The worker compares each caller's latest provider outcomes for the same workspace, endpoint and model. Both work and tests supply availability evidence. Only transport failures, timeouts, HTTP 408, 429 and server errors count toward consecutive failures. Other provider errors break the streak. Sandbox and budget failures supply no provider evidence.
+
+After three consecutive failures in the example window, the worker favors an available listed alternative with three consecutive successes. Existing priority and load rules order the alternatives. Check `routing.reason` for `provider_backoff`. The usual order applies if no qualified alternative exists, the pause expires or the original route succeeds. Pins and linked turns stay fixed. Failed requests never replay automatically. Keep fallback endpoints within the same data and billing permissions.
 
 ## Temporary repository access
 

@@ -243,8 +243,10 @@ class Provider:
                 if response.headers.get("content-encoding", "identity").lower() != "identity":
                     raise ProviderError("endpoint returned an unsupported content encoding")
                 yield response
-        except (httpx.RequestError, TimeoutError):
-            raise ProviderError("endpoint request failed or timed out", cooldown=True) from None
+        except (httpx.TimeoutException, TimeoutError):
+            raise ProviderError("endpoint request timed out", cooldown=True) from None
+        except httpx.RequestError:
+            raise ProviderError("endpoint transport failed", cooldown=True) from None
 
     async def request(
         self,

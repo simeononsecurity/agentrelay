@@ -118,6 +118,8 @@ def digest_matches(request, saved: str) -> bool:
 SUMMARY_SQL = """
 id, status, mode, workspace, endpoint, model, commit_sha AS "commit",
 json_extract(request, '$.purpose') AS purpose,
+json_extract(request, '$.assignment.profile') AS profile,
+json_extract(request, '$.assignment.parent_job_id') AS parent_job_id,
 submitted_at, started_at, finished_at, cancel_requested, patch IS NOT NULL AS has_patch
 """
 
@@ -431,8 +433,6 @@ class Store:
             values["routing"] = RouteDecision.model_validate_json(values["routing"])
         return JobDetail(
             **values,
-            profile=request.assignment.profile if request.assignment else None,
-            parent_job_id=request.assignment.parent_job_id if request.assignment else None,
             grant_id=request.grant_id,
             runner=request.runner,
             source_job_ids=request.source_job_ids,
@@ -517,7 +517,7 @@ class Store:
     def pending(self) -> list[sqlite3.Row]:
         with self.connect() as conn:
             return conn.execute(
-                "SELECT id, request, fingerprint, commit_sha, submitted_at "
+                "SELECT id, request, fingerprint, commit_sha, submitted_at, owner "
                 "FROM jobs WHERE status = 'queued' "
                 "ORDER BY submitted_at, id"
             ).fetchall()

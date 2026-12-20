@@ -124,7 +124,11 @@ def test_durable_session_rechecks_ownership_expiration_and_retention(relay):
         reopened = Relay(relay.settings, Store(relay.store.directory))
         follow = job("reviewer", parent_job_id=root.id)
         follow.task = "Explain point one"
-        for changes in [{"purpose": "test"}, {"endpoint": None}, {"model": None}]:
+        for changes in [
+            {"purpose": "test"},
+            {"endpoint": "beta", "model": None},
+            {"model": "wrong", "endpoint": None},
+        ]:
             with pytest.raises(RelayError):
                 await reopened.submit(follow.model_copy(update=changes), owner="one")
         for rejected, owner in [(follow, "two"), (job("architect", parent_job_id=root.id), "one")]:
@@ -141,13 +145,26 @@ def test_durable_session_rechecks_ownership_expiration_and_retention(relay):
             assert "PRIVATE_DRAFT" not in str(messages)
             return completion("Next answer")
 
-        later = await reopened.submit(follow, owner="one")
+        follow.request_id = "follow"
+        automatic = follow.model_copy(update={"endpoint": None, "model": None})
+        with pytest.raises(RelayError):
+            await reopened.submit(automatic, owner="two")
+        later = await reopened.submit(automatic, owner="one")
+        assert later.requested_endpoint == "alpha" and later.requested_model == "fixture"
+        for change in ({"endpoint": None}, {"model": None}, {}):
+            retry = await reopened.submit(follow.model_copy(update=change), owner="one")
+            assert retry.id == later.id
+        listed = reopened.store.jobs(1, None, None).jobs[0]
+        assert listed.profile == "reviewer" and listed.parent_job_id == root.id
         result = await execute(reopened, later, continuation)
         assert result.parent_job_id == root.id and result.result == "Next answer"
-        queued = await reopened.submit(follow, owner="one")
+        queued = await reopened.submit(
+            automatic.model_copy(update={"request_id": None}), owner="one"
+        )
         assert expire_payloads(relay.store, relay.settings, time.time() + 90000) == 2
+        assert (await reopened.submit(automatic, owner="one")).id == later.id
         with pytest.raises(RelayError):
-            await reopened.submit(follow, owner="one")
+            await reopened.submit(automatic.model_copy(update={"request_id": None}), owner="one")
         expired = await execute(reopened, queued, lambda req: pytest.fail("expired session"))
         assert expired.failure_kind == "policy"
         with relay.store.connect() as conn:
@@ -156,6 +173,11 @@ def test_durable_session_rechecks_ownership_expiration_and_retention(relay):
                 for r in conn.execute("SELECT request FROM jobs").fetchall()
             )
         assert (await relay.submit(first, owner="one")).id == root.id
+        from agentrelay.delegation import delegation_report
+
+        report = delegation_report(relay.store, "general", 1, identity="one", owner="one")
+        assert report.work_by_profile == {"reviewer": 3}
+        assert report.tests_by_profile == {}
 
     asyncio.run(verify())
 
@@ -256,6 +278,7 @@ def test_temporary_workspace_is_pinned_and_revocable(relay, tmp_path):
 @pytest.mark.parametrize("source", ["wikipedia", "crossref"])
 def test_public_search_is_bounded_and_cited(relay, monkeypatch, source):
     relay.settings.workspaces["general"].research_sources = [source]
+    relay.fingerprint = relay.settings.fingerprint()
     seen = []
     client = httpx.AsyncClient
 
@@ -275,6 +298,7 @@ def test_public_search_is_bounded_and_cited(relay, monkeypatch, source):
 
     def provider(req):
         assert b"orange" in req.content and b"<b>" not in req.content
+        assert "[1]" in json.loads(req.content)["messages"][-1]["content"]
         return completion("Fruit [1]")
 
     async def verify():
@@ -290,6 +314,13 @@ def test_public_search_is_bounded_and_cited(relay, monkeypatch, source):
             await worker.running[submitted.id].task
             result = relay.store.job(submitted.id)
             assert "Retrieved sources" in result.result and len(seen) == 1
+            evidence = result.result.split("Retrieved sources")[1]
+            assert "[1] https://" in evidence and "Fruit" in evidence and "orange" in evidence
+            from agentrelay.profiles import history
+
+            follow = job("researcher", parent_job_id=result.id)
+            messages = history(relay.store, relay.settings, follow, None)
+            assert messages[-1]["content"] == "Fruit [1]"
 
     asyncio.run(verify())
 
@@ -361,5 +392,30 @@ def test_real_profile_sandbox(relay):
         assert answer.status == "succeeded", answer.error
         stats = json.loads(answer.result.split("Python results\n")[-1])
         assert stats["mean"] == 4 and stats["slope_per_index"] == 2
+
+    asyncio.run(verify())
+
+
+def test_sandbox_reports_exact_outlier_counts():
+    from agentrelay.profile_entry import calculate
+
+    sample = calculate([2, 4, 6, 8, 10])
+    assert sample["outlier_fences_1_5_iqr"] == [-2, 14]
+    assert sample["outlier_count_1_5_iqr"] == 0
+    assert calculate([2, 4, 6, 8, 80])["outlier_count_1_5_iqr"] == 1
+
+
+def test_explicit_parent_needs_both_pins(relay):
+    relay.settings.endpoints["alpha"].selection = "explicit"
+    relay.fingerprint = relay.settings.fingerprint()
+
+    async def verify():
+        first = await relay.submit(job())
+        assert (await execute(relay, first, lambda req: completion("ok"))).status == "succeeded"
+        follow = job(parent_job_id=first.id)
+        for args in ({"endpoint": None}, {"model": None}, {"endpoint": None, "model": None}):
+            with pytest.raises(RelayError):
+                await relay.submit(follow.model_copy(update=args))
+        assert (await relay.submit(follow)).parent_job_id == first.id
 
     asyncio.run(verify())
