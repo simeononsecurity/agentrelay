@@ -4,6 +4,8 @@ Delegate coding jobs to multiple AI endpoints through MCP. Run jobs in parallel,
 
 [Quick start](#quick-start) · [Demos](#demos) · [MCP tools](#mcp-tools) · [Docker service](docs/mcp-container.md) · [Release notes](docs/release-0.4.md)
 
+[![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/simeononsecurity/agentrelay)
+
 ## Demos
 
 The demos show real AgentRelay MCP and Docker runs using a synthetic shipping repository and simulated inference. The screens show selected results from the runs.
