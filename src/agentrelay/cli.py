@@ -14,6 +14,7 @@ from pydantic import ValidationError
 from .batches import BatchRequest, BatchService
 from .config import load_settings
 from .controls import budget_status
+from .delegation import delegation_report
 from .domain import JobRequest, RelayError
 from .evidence import evaluation_report, submit_evaluation
 from .mcp_server import create_server
@@ -49,6 +50,10 @@ def parse_args() -> argparse.Namespace:
     submit.add_argument("--endpoint")
     submit.add_argument("--model")
     submit.add_argument("--request-id")
+    submit.add_argument("--purpose", choices=["work", "test"], default="work")
+    report = commands.add_parser("delegation-report", help="count work, tests and reported skips")
+    report.add_argument("workspace")
+    report.add_argument("--days", type=int, default=1)
     batch = commands.add_parser("batch-submit", help="queue a batch from a JSON file or stdin")
     batch.add_argument("request", help="path to JSON, or - to read stdin")
     commands.add_parser("batch-status", help="show jobs and patch overlaps").add_argument(
@@ -155,6 +160,7 @@ def dispatch(relay: Relay, args: argparse.Namespace) -> int:
                 model=args.model,
                 endpoint=args.endpoint,
                 request_id=args.request_id,
+                purpose=args.purpose,
             )
             print(asyncio.run(relay.submit(request)).model_dump_json(indent=2))
         case "batch-submit":
@@ -188,6 +194,12 @@ def dispatch(relay: Relay, args: argparse.Namespace) -> int:
                 raise RelayError("unknown workspace")
             report = budget_status(relay.store, args.workspace, config.budget)
             print(report.model_dump_json(indent=2))
+        case "delegation-report":
+            if args.workspace not in relay.settings.workspaces:
+                raise RelayError("unknown workspace")
+            print(
+                delegation_report(relay.store, args.workspace, args.days).model_dump_json(indent=2)
+            )
         case "audit-history":
             audit = audit_history(relay.store, args.limit, args.before)
             print(audit.model_dump_json(indent=2))

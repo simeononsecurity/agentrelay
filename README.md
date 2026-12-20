@@ -129,9 +129,11 @@ flowchart LR
 | Inspect routing and usage | `get_job_status`, `get_endpoint_scorecards`, `get_workspace_budget` |
 | Compare models | `submit_evaluation_batch`, `get_evaluation_results` |
 
-Use a stable `request_id` for safe submission retries. For local text-only prompts, use `submit_text_completion` over stdio.
+Use a stable `request_id` for safe submission retries. For tool-free text jobs, use
+`submit_text_completion` locally or with an approved [text-only workspace](docs/service-operations.md#text-only-delegation).
+Use `record_delegation_skip` for a reason code and `get_delegation_report` for work, test and skip counts.
 
-Add `--canonical-only` after `mcp` or `mcp-http` to advertise 20 tools. The default retains 13 compatibility aliases. [Setup and recovery examples](docs/release-0.4.md)
+Add `--canonical-only` after `mcp` or `mcp-http` to advertise 22 tools. The default retains 13 compatibility aliases. [Setup and recovery examples](docs/release-0.4.md)
 
 ## Data boundaries
 

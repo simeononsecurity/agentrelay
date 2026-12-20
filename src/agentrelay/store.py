@@ -107,8 +107,17 @@ def payload_digest(payload: str) -> str:
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
+def digest_matches(request, saved: str) -> bool:
+    # Expired requests from older versions lack the purpose field.
+    return payload_digest(request.model_dump_json()) == saved or (
+        request.purpose == "work"
+        and payload_digest(request.model_dump_json(exclude={"purpose"})) == saved
+    )
+
+
 SUMMARY_SQL = """
 id, status, mode, workspace, endpoint, model, commit_sha AS "commit",
+json_extract(request, '$.purpose') AS purpose,
 submitted_at, started_at, finished_at, cancel_requested, patch IS NOT NULL AS has_patch
 """
 
@@ -320,7 +329,7 @@ class Store:
             raise RelayError("request_id already belongs to a different job")
         digest = row["request_digest"]
         matches = (
-            payload_digest(request.model_dump_json()) == digest
+            digest_matches(request, digest)
             if digest is not None
             else JobRequest.model_validate_json(row["request"]) == request
         )
@@ -437,7 +446,9 @@ class Store:
         *,
         workspaces: frozenset[str] | None = None,
         owner: str | None = None,
+        private_owners: dict[str, str] | None = None,
     ) -> JobsPage:
+        private_owners = private_owners or {}
         with self.connect() as conn:
             cursor = None
             if before is not None:
@@ -446,17 +457,25 @@ class Store:
                 ).fetchone()
                 if cursor is None or (
                     workspaces is not None
-                    and (cursor["workspace"] not in workspaces or cursor["owner"] != owner)
+                    and (
+                        cursor["workspace"] not in workspaces
+                        or cursor["owner"] != private_owners.get(cursor["workspace"], owner)
+                    )
                 ):
                     raise RelayError("unknown pagination cursor")
             if workspaces is not None and not workspaces:
                 return JobsPage(jobs=[])
             predicates, params = [], []
             if workspaces is not None:
-                predicates.append("workspace IN (" + ", ".join("?" for _ in workspaces) + ")")
-                params.extend(sorted(workspaces))
-                predicates.append("owner IS NOT DISTINCT FROM ?")
-                params.append(owner)
+                groups: dict[str | None, list[str]] = {}
+                for name in sorted(workspaces):
+                    groups.setdefault(private_owners.get(name, owner), []).append(name)
+                scopes = []
+                for identity, names in groups.items():
+                    slots = ", ".join("?" for _ in names)
+                    scopes.append(f"(workspace IN ({slots}) AND owner IS NOT DISTINCT FROM ?)")
+                    params.extend([*names, identity])
+                predicates.append("(" + " OR ".join(scopes) + ")")
             if cursor is not None:
                 predicates.append("(submitted_at, id) < (?, ?)")
                 params.extend((cursor["submitted_at"], cursor["id"]))

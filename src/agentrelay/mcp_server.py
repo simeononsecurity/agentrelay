@@ -10,6 +10,14 @@ from pydantic import Field
 from .batches import BatchId, BatchItem, BatchReport, BatchRequest, BatchService
 from .config import ModelId, Name
 from .controls import BudgetStatus, budget_status
+from .delegation import (
+    DelegationReport,
+    ReportDays,
+    SkipReason,
+    SkipReceipt,
+    delegation_report,
+    record_skip,
+)
 from .domain import (
     JobDetail,
     JobId,
@@ -18,6 +26,7 @@ from .domain import (
     JobsPage,
     Patch,
     ProbeInfo,
+    Purpose,
     RelayError,
     RequestId,
     RouteInfo,
@@ -65,6 +74,10 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
             "Lower priority numbers win. Omit endpoint and model for automatic routing, "
             "or pin both to choose a specific approved route. "
             "Use submit_workspace_job, then get_job_status or wait_for_job. "
+            "For sanitized reasoning without repository access choose a text_only workspace "
+            "and submit_text_completion. Supply sources because text jobs have no tools. "
+            "Use purpose=test for validation. Report a skipped delegation with "
+            "record_delegation_skip and a reason code only. "
             "Use submit_job_batch for independent jobs on one Git commit. "
             "Use get_job_patch to review a proposal and its checks. "
             "Use a stable request_id on retries and find_submission to recover lost IDs. "
@@ -120,16 +133,28 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         relay.sweep_retention()
         return client
 
+    def owner_for(client, workspace: str | None) -> str | None:
+        if client is None:
+            return None
+        config = relay.settings.workspaces.get(workspace) if workspace else None
+        if config and config.text_only:
+            return client.owner or "text:" + client.id
+        return client.owner
+
     def resource_workspace(table: Literal["jobs", "batches"], resource_id: str) -> str | None:
         client = current_client() if remote else None
         if client is None:
             return None
         with relay.store.connect() as conn:
             row = conn.execute(
-                f"SELECT workspace FROM {table} WHERE id = ? AND owner IS NOT DISTINCT FROM ?",
-                (resource_id, client.owner),
+                f"SELECT workspace, owner FROM {table} WHERE id = ?",
+                (resource_id,),
             ).fetchone()
-        return row[0] if row is not None else None
+        return row[0] if row and row[1] == owner_for(client, row[0]) else None
+
+    def purpose_for(request_id: str | None, purpose: Purpose) -> Purpose:
+        # Older gateways can label validation before they refresh their argument schema.
+        return "test" if request_id and request_id.startswith("test-") else purpose
 
     def endpoints_for(client) -> frozenset[str]:
         return frozenset(
@@ -191,12 +216,12 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
 
     @register("list_allowed_workspaces", READ_LOCAL)
     async def list_workspaces() -> list[WorkspaceInfo]:
-        """List approved workspaces, capabilities and HEAD commits (null if unavailable)."""
+        """List approved workspaces. Text-only workspaces have no files, tools or commit."""
         client = await asyncio.to_thread(authorize, "list_allowed_workspaces")
         visible = [
             item for item in relay.workspaces() if client is None or item.name in client.workspaces
         ]
-        await asyncio.gather(*(resolve_head(item) for item in visible))
+        await asyncio.gather(*(resolve_head(item) for item in visible if not item.text_only))
         return visible
 
     @register("check_inference_endpoint", READ_PROVIDER)
@@ -219,6 +244,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         workspace: Name,
         items: Annotated[list[BatchItem], Field(min_length=2, max_length=12)],
         request_id: RequestId | None = None,
+        purpose: Purpose = "work",
     ) -> BatchReport:
         """Queue independent jobs against one pinned commit. Each item may select its own route."""
         client = authorize("submit_job_batch", workspace=workspace, scoped=True, right="submit")
@@ -226,6 +252,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
             BatchRequest(
                 workspace=workspace,
                 items=items,
+                purpose=purpose_for(request_id, purpose),
                 request_id=scoped_key(client, workspace, request_id),
             ),
             owner=client.owner if client else None,
@@ -262,7 +289,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
             limit=limit,
             before=before,
             restrict_owner=client is not None,
-            owner=client.owner if client else None,
+            owner=owner_for(client, workspace),
         )
 
     @register("submit_workspace_job", QUEUE_JOB)
@@ -274,6 +301,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         model: ModelId | None = None,
         request_id: RequestId | None = None,
         runner: Runner = "builtin",
+        purpose: Purpose = "work",
     ) -> JobDetail:
         """Inspect or propose a patch using the built-in tools or approved OpenCode sandbox."""
         client = authorize("submit_workspace_job", workspace=workspace, scoped=True, right="submit")
@@ -283,6 +311,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
                 workspace=workspace,
                 mode=mode,
                 runner=runner,
+                purpose=purpose_for(request_id, purpose),
                 endpoint=endpoint,
                 model=model,
                 request_id=scoped_key(client, workspace, request_id),
@@ -296,17 +325,86 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         endpoint: Name | None = None,
         model: ModelId | None = None,
         request_id: RequestId | None = None,
+        workspace: Name | None = None,
+        purpose: Purpose = "work",
     ) -> JobDetail:
-        """Queue a single text completion with no workspace files or tools."""
-        authorize("submit_text_completion", right="local")
+        """Delegate sanitized reasoning or source review with no files, shell, network or tools.
+
+        Remote clients need submit permission on a text-only workspace. Omit workspace
+        only when exactly one is authorized. Mark connectivity checks with purpose=test.
+        """
+        if remote and workspace is None:
+            principal = current_client()
+            choices = [
+                name
+                for name in (principal.workspaces if principal else ())
+                if relay.settings.workspaces[name].text_only
+            ]
+            if len(choices) == 1:
+                workspace = choices[0]
+        client = authorize(
+            "submit_text_completion", workspace=workspace, scoped=True, right="submit"
+        )
+        if workspace is not None:
+            config = relay.settings.workspaces.get(workspace)
+            if config is None or not config.text_only:
+                raise RelayError("choose a text-only workspace")
         return await relay.submit(
             JobRequest(
                 task=task,
                 mode="complete",
+                workspace=workspace,
+                purpose=purpose_for(request_id, purpose),
                 endpoint=endpoint,
                 model=model,
-                request_id=request_id,
-            )
+                request_id=scoped_key(client, workspace, request_id) if workspace else request_id,
+            ),
+            owner=owner_for(client, workspace),
+        )
+
+    @register(
+        "record_delegation_skip",
+        ToolAnnotations(
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
+    )
+    def record_delegation_skip(
+        workspace: Name,
+        reason: SkipReason,
+        request_id: RequestId,
+    ) -> SkipReceipt:
+        """Record one skipped assignment by reason only. Use an opaque unique retry ID.
+
+        For mismatches or privacy restrictions use an authorized text workspace.
+        Do not include task details, repository names or private identifiers.
+        """
+        client = authorize(
+            "record_delegation_skip", workspace=workspace, scoped=True, right="submit"
+        )
+        if workspace not in relay.settings.workspaces:
+            raise RelayError("unknown workspace")
+        return record_skip(
+            relay.store, client.id if client else "stdio.local", workspace, reason, request_id
+        )
+
+    @register("get_delegation_report", READ_LOCAL)
+    def get_delegation_report(workspace: Name, days: ReportDays = 1) -> DelegationReport:
+        """Count work, tests, unclassified jobs and reported skips for a rolling window.
+
+        Client discovery and catalog probe counts span workspaces. Never sum them across reports.
+        """
+        client = authorize("get_delegation_report", workspace=workspace, scoped=True)
+        if workspace not in relay.settings.workspaces:
+            raise RelayError("unknown workspace")
+        return delegation_report(
+            relay.store,
+            workspace,
+            days,
+            identity=client.id if client else None,
+            owner=owner_for(client, workspace),
         )
 
     @register("find_submission", READ_LOCAL)
@@ -316,7 +414,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         if workspace not in relay.settings.workspaces:
             raise RelayError("unknown workspace")
         key = scoped_key(client, workspace, request_id)
-        owner = client.owner if client else None
+        owner = owner_for(client, workspace)
         # Job and batch keys are independent. Never return another owner's ID,
         # even if a local caller supplies a remote key verbatim.
         with relay.store.connect() as conn:
@@ -361,7 +459,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         position = None
         if job.status == "queued":
             position = relay.store.queue_position(
-                job, scoped=client is not None, owner=client.owner if client else None
+                job, scoped=client is not None, owner=owner_for(client, job.workspace)
             )
         return JobProgress(
             status=job.status,
@@ -427,6 +525,13 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
             status,
             workspaces=client.workspaces if client is not None else None,
             owner=client.owner if client else None,
+            private_owners={
+                name: owner_for(client, name)
+                for name in client.workspaces
+                if relay.settings.workspaces[name].text_only
+            }
+            if client
+            else None,
         )
 
     @register("cancel_agent_job", CANCEL_JOB)

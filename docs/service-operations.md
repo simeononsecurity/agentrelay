@@ -17,6 +17,60 @@ ready_max_queue_age_s = 300
 
 Workers publish a heartbeat every five seconds. A queue becomes unready when its oldest waiting job exceeds the configured age. An empty queue still needs a recent heartbeat.
 
+## Text-only delegation
+
+Use an opt-in workspace for reasoning, summarizing supplied research and
+reviewing sanitized excerpts. No checkout, files, shell, browsing, patches,
+OpenCode, benchmarks or automatic overflow are available. The model provider
+receives the supplied text. Choose approved endpoints and omit sensitive data.
+
+```toml
+[workspaces.general]
+text_only = true
+endpoints = ["local"]
+retention_days = 1
+
+[workspaces.general.budget]
+daily_tokens = 250000
+max_concurrent = 1
+
+[remote.clients.reviewer]
+token_env = "REVIEWER_TOKEN"
+workspaces = ["general"]
+can_submit = true
+```
+
+Grant the named workspace and submit rights only to intended clients or OIDC
+subjects. Remote text jobs belong to the authenticated client or subject. Users
+sharing one gateway credential share its identity. Repository permissions stay
+unchanged. The workspace budget is shared. Retention expires stored prompts and
+results after the configured period, excluding external logs and backups.
+
+1. Check `list_allowed_workspaces` for `text_only=true` and a null commit.
+   Match allowed endpoints against `list_inference_models`.
+2. Call `submit_text_completion` with `workspace`, sanitized `task` and an opaque
+   stable `request_id`. Omit the workspace remotely only if exactly one text
+   workspace is permitted. Local stdio keeps workspace-free completion.
+3. Use `find_submission` to recover an ID and `get_job_status` for the result.
+   Check claims against the supplied sources.
+
+## Delegation reports
+
+- Mark validation jobs and batches with `purpose="test"` or an MCP request ID
+  starting with `test-`. Other submissions default to `work`. Benchmarks count
+  as tests. Combined patch checks do not invoke models and are excluded.
+- For a skipped assignment, call `record_delegation_skip` with a permitted
+  workspace, opaque retry ID in `request_id` and a `reason` such as
+  `workspace_mismatch` or `privacy_restriction`. Use a text workspace for
+  mismatches. Send no project names or task content. The audit stores a digest
+  for retries. Unreported skips are unknown. Lookups never imply a skip.
+- Call `get_delegation_report` with `workspace` and `days` (1 to 365, default 1).
+  Count individual submitted jobs, including batch members, once per rolling
+  window. Older unlabeled jobs are unclassified. Jobs follow normal visibility.
+  Skip counts belong to the caller. Probe and lookup counts are client-wide.
+  The local command `agentrelay delegation-report general --days 7` aggregates
+  across clients.
+
 ## Choosing a model
 
 Call `list_allowed_workspaces` and `list_inference_models`. Intersect the workspace's

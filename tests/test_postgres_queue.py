@@ -10,6 +10,7 @@ from test_integration import completion, run_git
 from agentrelay.batches import BatchRequest, BatchService
 from agentrelay.config import Settings
 from agentrelay.controls import budget_status
+from agentrelay.delegation import delegation_report, record_skip
 from agentrelay.domain import JobRequest, Usage
 from agentrelay.mcp_server import create_server
 from agentrelay.remote import RemotePrincipal, audit, audit_history
@@ -45,6 +46,25 @@ def postgres(tmp_path):
             if first:
                 first.close()
             admin.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
+
+
+def test_postgres_text_reports_and_private_listing(postgres):
+    a, b = postgres
+    for who in ("one", "two"):
+        request = JobRequest(mode="complete", workspace="general", task="summary")
+        a.submit(request, "settings", None, 10, owner=who)
+    with ThreadPoolExecutor(2) as pool:
+        futures = [
+            pool.submit(record_skip, db, "one", "general", "privacy_restriction", "same")
+            for db in (a, b)
+        ]
+    assert sum(f.result().recorded for f in futures) == 1
+    page = b.jobs(
+        10, None, None, workspaces=frozenset({"general"}), private_owners={"general": "one"}
+    )
+    assert len(page.jobs) == 1 and page.jobs[0].purpose == "work"
+    report = delegation_report(a, "general", 1, identity="one", owner="one")
+    assert report.work_jobs == 1 and report.skipped_by_reason == {"privacy_restriction": 1}
 
 
 def test_postgres_claim_is_atomic_and_expired_worker_is_fenced(postgres):

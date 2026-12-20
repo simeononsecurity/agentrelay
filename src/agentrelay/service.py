@@ -49,6 +49,8 @@ class Relay:
             workspace = self.settings.workspaces.get(request.workspace)
             if workspace is None:
                 raise RelayError("unknown workspace; use list_workspaces")
+            if workspace.text_only != (request.mode == "complete"):
+                raise RelayError("text completions require a text-only workspace and vice versa")
             if request.mode == "propose" and not workspace.writable:
                 raise RelayError("workspace is configured for inspection only")
             if (
@@ -114,6 +116,7 @@ class Relay:
         return [
             WorkspaceInfo(
                 name=name,
+                text_only=workspace.text_only,
                 overflow=workspace.overflow,
                 endpoints=workspace.endpoints,
                 writable=workspace.writable,
@@ -146,7 +149,7 @@ class Relay:
         if not self.routes(request):
             raise RelayError("no configured route matches; check model, endpoint and workspace")
         commit = None
-        if request.workspace:
+        if request.workspace and request.mode != "complete":
             commit = await current_commit(self.settings.workspaces[request.workspace])
         job_id = self.store.submit(
             request, self.fingerprint, commit, self.settings.max_queue, owner=owner

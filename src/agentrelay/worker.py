@@ -306,9 +306,17 @@ class Worker:
         try:
             async with asyncio.timeout(self.settings.max_runtime_s):
                 snapshot = None
-                workspace = None
-                if request.workspace is not None and commit is not None:
-                    workspace = self.settings.workspaces[request.workspace]
+                workspace = (
+                    self.settings.workspaces.get(request.workspace) if request.workspace else None
+                )
+                if workspace and workspace.text_only:
+                    if (
+                        request.mode != "complete"
+                        or commit is not None
+                        or request.runner != "builtin"
+                    ):
+                        raise RelayError("invalid text-only job")
+                elif workspace and commit is not None:
                     snapshot = await Snapshot.open(
                         workspace,
                         commit,

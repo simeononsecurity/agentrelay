@@ -187,10 +187,11 @@ class Overflow(StrictModel):
 
 
 class Workspace(StrictModel):
-    path: str
+    text_only: bool = False
+    path: str | None = None
     endpoints: list[Name] = Field(min_length=1, max_length=32)
     overflow: Overflow | None = None
-    include: list[str] = Field(min_length=1, max_length=64)
+    include: list[str] = Field(default_factory=list, max_length=64)
     exclude: list[str] = Field(default_factory=list, max_length=64)
     writable: bool = False
     opencode: bool = False
@@ -205,6 +206,22 @@ class Workspace(StrictModel):
 
     @model_validator(mode="after")
     def check_patterns(self) -> "Workspace":
+        if self.text_only:
+            if (
+                self.path is not None
+                or self.include
+                or self.exclude
+                or self.writable
+                or self.opencode
+                or self.checks
+                or self.protected_checks
+                or self.overflow
+                or self.evaluations
+                or self.evidence_routing
+            ):
+                raise ValueError("text-only workspaces forbid repository and overflow settings")
+        elif not self.path or not self.include:
+            raise ValueError("repository workspaces require path and include")
         for pattern in self.include + self.exclude:
             if (
                 not pattern
@@ -364,6 +381,8 @@ class Settings(StrictModel):
                     if model[field] is None:
                         del model[field]
         for workspace in policy["workspaces"].values():
+            if not workspace["text_only"]:
+                del workspace["text_only"]
             if not workspace["opencode"]:
                 del workspace["opencode"]
             if not workspace["checks"]:
@@ -395,5 +414,6 @@ def load_settings(path: Path) -> Settings:
             if relative:
                 setattr(settings.remote, field, str((path.parent / relative).resolve()))
     for workspace in settings.workspaces.values():
-        workspace.path = str((path.parent / Path(workspace.path).expanduser()).resolve())
+        if workspace.path is not None:
+            workspace.path = str((path.parent / Path(workspace.path).expanduser()).resolve())
     return settings

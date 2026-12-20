@@ -6,6 +6,7 @@ from .config import ModelId, ModelPricing, Name, Overflow, SelectionMode, Strict
 
 Mode = Literal["inspect", "propose", "complete", "combine"]
 Runner = Literal["builtin", "opencode"]
+Purpose = Literal["work", "test"]
 FailureKind = Literal[
     "provider", "verification", "timeout", "sandbox", "worker", "policy", "budget", "conflict"
 ]
@@ -34,6 +35,7 @@ class RelayError(RuntimeError):
 
 class JobRequest(StrictModel):
     task: Task
+    purpose: Purpose = "work"
     runner: Runner = "builtin"
     mode: Mode = "inspect"
     workspace: Name | None = None
@@ -53,8 +55,8 @@ class JobRequest(StrictModel):
 
     @model_validator(mode="after")
     def check_workspace(self) -> "JobRequest":
-        if (self.workspace is None) != (self.mode == "complete"):
-            raise ValueError("inspect and propose require a workspace; complete uses no workspace")
+        if self.workspace is None and self.mode != "complete":
+            raise ValueError("repository jobs require a workspace")
         if self.mode == "combine":
             if (
                 len(set(self.source_job_ids)) != len(self.source_job_ids)
@@ -84,6 +86,7 @@ class Usage(BaseModel):
 
 
 class JobSummary(BaseModel):
+    purpose: Purpose | None = None
     id: JobId
     status: Status
     mode: Mode
@@ -233,6 +236,7 @@ class RouteInfo(BaseModel):
 
 
 class WorkspaceInfo(BaseModel):
+    text_only: bool = False
     name: Name
     overflow: Overflow | None = None
     endpoints: list[Name]

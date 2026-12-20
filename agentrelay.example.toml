@@ -39,6 +39,16 @@ context_tokens = 32768
 # capacity = 1
 #
 # Enable a repository after checking its paths and approved endpoints.
+# For repository-independent work, see docs/service-operations.md.
+# Grant only the intended remote client access to "general".
+#
+# [workspaces.general]
+# text_only = true
+# endpoints = ["local"]
+# retention_days = 1
+# [workspaces.general.budget]
+# max_concurrent = 1
+# daily_tokens = 250000
 #
 # [workspaces.demo]
 # path = "./demo"

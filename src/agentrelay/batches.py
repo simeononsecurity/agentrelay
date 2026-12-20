@@ -15,6 +15,7 @@ from .domain import (
     JobRequest,
     JobSummary,
     ProtectedCheckResult,
+    Purpose,
     RelayError,
     RequestId,
     Runner,
@@ -75,6 +76,7 @@ class BatchItem(StrictModel):
 
 
 class BatchRequest(StrictModel):
+    purpose: Purpose = "work"
     workspace: Name
     items: list[BatchItem] = Field(min_length=2, max_length=12)
     request_id: RequestId | None = None
@@ -178,7 +180,7 @@ class BatchService:
     ) -> str | None:
         if request.request_id is None:
             return None
-        from .store import payload_digest
+        from .store import digest_matches
 
         row = conn.execute(
             "SELECT id, request, request_digest, owner FROM batches WHERE request_id = ?",
@@ -190,7 +192,7 @@ class BatchService:
             raise RelayError("request_id already belongs to a different batch")
         saved = row["request_digest"]
         matches = (
-            payload_digest(request.model_dump_json()) == saved
+            digest_matches(request, saved)
             if saved is not None
             else BatchRequest.model_validate_json(row["request"]) == request
         )
@@ -206,6 +208,7 @@ class BatchService:
 
         jobs = [item.job_request(request.workspace) for item in request.items]
         for position, job in enumerate(jobs, 1):
+            job.purpose = request.purpose
             try:
                 if not self.relay.routes(job):
                     raise RelayError(

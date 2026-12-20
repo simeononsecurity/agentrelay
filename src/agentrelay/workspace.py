@@ -73,6 +73,8 @@ async def git(
 
 
 async def ensure_root(workspace: Workspace) -> None:
+    if workspace.text_only or workspace.path is None:
+        raise RelayError("text-only workspace has no repository")
     top = await git(workspace.path, "rev-parse", "--show-toplevel", limit=8192)
     if os.fsdecode(top.rstrip(b"\n")) != workspace.path:
         raise RelayError("workspace path must name the Git repository root")
