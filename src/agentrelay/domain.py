@@ -2,7 +2,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, computed_field, field_validator, model_validator
 
-from .config import ModelId, Name, Overflow, SelectionMode, StrictModel
+from .config import ModelId, ModelPricing, Name, Overflow, SelectionMode, StrictModel
 
 Mode = Literal["inspect", "propose", "complete", "combine"]
 Runner = Literal["builtin", "opencode"]
@@ -140,6 +140,7 @@ class EvidenceSample(BaseModel):
 
 
 class RouteDecision(BaseModel):
+    pricing: ModelPricing | None = None
     reason: RouteReason
     selected_endpoint: Name
     selected_model: ModelId
@@ -165,6 +166,20 @@ class JobDetail(JobSummary):
     merge_conflicts: list[str] = Field(default_factory=list)
     evaluation: Name | None = None
     artifact_expired: bool = False
+
+    @computed_field
+    @property
+    def estimated_cost_micros(self) -> int | None:
+        rates = self.routing.pricing if self.routing else None
+        return rates.estimate(self.usage.input_tokens, self.usage.output_tokens) if rates else None
+
+    @computed_field
+    @property
+    def reference_cost_micros(self) -> int | None:
+        rates = self.routing.pricing if self.routing else None
+        if rates and rates.reference:
+            return rates.reference.estimate(self.usage.input_tokens, self.usage.output_tokens)
+        return None
 
 
 class JobsPage(BaseModel):
@@ -202,6 +217,7 @@ class Patch(BaseModel):
 
 
 class RouteInfo(BaseModel):
+    pricing: ModelPricing = Field(default_factory=ModelPricing)
     selection: SelectionMode = "auto"
     guidance: str | None = None
     endpoint: Name

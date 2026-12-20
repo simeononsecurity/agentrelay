@@ -148,6 +148,7 @@ def select_route(
     return Selection(
         chosen,
         RouteDecision(
+            pricing=chosen.model_config.pricing(),
             reason=reason,
             selected_endpoint=chosen.endpoint,
             selected_model=chosen.model,

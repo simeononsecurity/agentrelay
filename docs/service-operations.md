@@ -47,6 +47,37 @@ for a soft preference. Priorities apply across endpoints. Use separate endpoints
 and a shared pool for distinct priorities on the same hardware. Guidance and
 context metadata do not authorize external processing or increase request limits.
 
+## Model costs
+
+Set prices per endpoint and model in TOML. Both rates use integer USD
+microdollars per million tokens. Multiply the USD price per million by
+1,000,000. Omit unknown values. Zero explicitly represents no token fee.
+
+```toml
+[endpoints.local.models."local-coder"]
+input_micros_per_million = 0
+output_micros_per_million = 0
+reference = { input_micros_per_million = 250000, output_micros_per_million = 500000 }
+```
+
+In this example, 1,000 input and 200 output tokens cost zero in provider fees.
+At reference prices of $0.25 and $0.50 per million the same job has a comparison
+value of 350 microdollars ($0.00035).
+
+| MCP field | Meaning |
+| --- | --- |
+| `list_inference_models` → `pricing` | Configured input and output rates for this exact route. Compare suitable routes using expected token counts. Priority and pins still govern scheduling. |
+| `pricing.reference` | Optional comparison rates. These never fund a request or set a spending limit. |
+| `get_job_status` → `routing.pricing` | Rates captured at assignment. Later configuration changes leave earlier jobs unchanged. |
+| `estimated_cost_micros` and `reference_cost_micros` | Job estimates from reported token counts. Missing rates or usage yield null. |
+
+Clients with route access see its prices. Keep confidential contract terms out
+of these fields. Update static rates when prices change. Drain the queue before
+changing budget rates and restart listeners and workers together. The job
+estimate rounds up once. Workspace budgets reserve per request and round each
+direction separately. Flat token rates exclude cache discounts, fixed charges,
+electricity and hardware costs. Verify invoices with your provider.
+
 ## OpenRouter overflow
 
 Overflow defaults to off. Enable only for workspaces approved for external processing.

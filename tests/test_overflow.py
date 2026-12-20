@@ -261,6 +261,8 @@ def test_overflow_requires_live_capacity_pressure(tmp_path, monkeypatch, case):
                     assert job.failure_kind == "budget" and sent == ["fixture"]
                 else:
                     assert job.status == "succeeded" and sent == ["fixture", MODEL]
+                    assert job.estimated_cost_micros == 20
+                    assert job.reference_cost_micros is None
                     assert (
                         budget_status(
                             relay.store, "demo", settings.workspaces["demo"].budget

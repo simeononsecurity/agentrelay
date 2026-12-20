@@ -23,12 +23,36 @@ class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
-class ModelConfig(StrictModel):
+class TokenRates(StrictModel):
+    """USD microdollars per million tokens. None means unknown, zero means free."""
+
+    input_micros_per_million: int | None = Field(default=None, ge=0, le=1_000_000_000)
+    output_micros_per_million: int | None = Field(default=None, ge=0, le=1_000_000_000)
+
+    def estimate(self, inputs: int | None, outputs: int | None) -> int | None:
+        incoming, outgoing = self.input_micros_per_million, self.output_micros_per_million
+        if inputs is None or outputs is None or incoming is None or outgoing is None:
+            return None
+        # Round once for the whole job. Budget reservations round each request up.
+        return (inputs * incoming + outputs * outgoing + 999_999) // 1_000_000
+
+
+class ModelPricing(TokenRates):
+    reference: TokenRates | None = None
+
+
+class ModelConfig(ModelPricing):
     guidance: str | None = Field(default=None, min_length=1, max_length=400)
     context_tokens: int | None = Field(default=None, ge=2048, le=10_000_000)
     tools: bool = True
-    input_micros_per_million: int | None = Field(default=None, ge=0, le=1_000_000_000)
-    output_micros_per_million: int | None = Field(default=None, ge=0, le=1_000_000_000)
+
+    def pricing(self) -> ModelPricing:
+        # Keep the public and persisted snapshot independent of operator metadata.
+        return ModelPricing(
+            input_micros_per_million=self.input_micros_per_million,
+            output_micros_per_million=self.output_micros_per_million,
+            reference=self.reference.model_copy() if self.reference else None,
+        )
 
 
 class Endpoint(StrictModel):
@@ -333,8 +357,9 @@ class Settings(StrictModel):
             if not endpoint["openai_stream_usage"]:
                 del endpoint["openai_stream_usage"]
             for model in endpoint["models"].values():
-                # Guidance informs callers but never changes execution policy.
+                # Guidance and reference rates do not affect admission or billing limits.
                 del model["guidance"]
+                del model["reference"]
                 for field in ("input_micros_per_million", "output_micros_per_million"):
                     if model[field] is None:
                         del model[field]

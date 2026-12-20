@@ -2,7 +2,7 @@
 
 Delegate coding jobs to multiple AI endpoints through MCP. Run jobs in parallel, review Git patches, and rerun protected checks before applying a combined change.
 
-[Quick start](#quick-start) · [Demos](#demos) · [MCP tools](#mcp-tools) · [Docker service](docs/mcp-container.md) · [Release notes](docs/release-0.4.md)
+[Quick start](#quick-start) · [Demos](#demos) · [MCP tools](#mcp-tools) · [Docker service](docs/mcp-container.md) · [Release notes](docs/release-0.5.md)
 
 [![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/simeononsecurity/agentrelay)
 
@@ -27,6 +27,7 @@ AgentRelay merges edits to separate lines, runs the same protected check on the 
 | Capability | What AgentRelay does |
 | --- | --- |
 | Multiple inference endpoints | Routes jobs across OpenAI-compatible and Anthropic-compatible APIs. Set capacity per endpoint or shared pool. |
+| [Model selection and costs](docs/service-operations.md#choosing-a-model) | Publish routing guidance, pin a specialist and compare estimated job costs against reference prices. |
 | Parallel jobs and batches | Queues independent jobs against one commit and flags overlapping paths for review. |
 | Sandboxed OpenCode | Runs on a disposable snapshot and returns a Git patch. A separate offline container runs verification. |
 | Protected checks | Compares the base and candidate using checks supplied by a trusted image. |
@@ -146,6 +147,7 @@ Add `--canonical-only` after `mcp` or `mcp-http` to advertise 20 tools. The defa
 | [Service operations](docs/service-operations.md) | Configure health probes, live progress, OIDC, and distributed workers. |
 | [OpenCode setup](docs/opencode.md) | Build the sandbox image and run repository or protected checks. |
 | [Batches and scorecards](docs/batches-and-scorecards.md) | Compare routes, review overlaps, and read benchmark results. |
+| [0.5 release notes](docs/release-0.5.md) | Configure model pricing, routing guidance and opt-in overflow. |
 | [0.4 release notes](docs/release-0.4.md) | Recover submissions, poll progress and match provider model IDs. |
 | [Research and compatibility](docs/research-0.4.md) | Compare MCP behavior, provider conventions and security checks. |
 | [0.3 release notes](docs/release-0.3.md) | Review service and worker changes and plan an upgrade. |

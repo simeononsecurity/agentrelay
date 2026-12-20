@@ -153,7 +153,9 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
     ) -> list[RouteInfo]:
         """List routes and operator guidance. Lower priority numbers win among available routes.
 
-        Explicit routes require an endpoint pin. Overflow routes are scheduler-only.
+        Compare pricing in USD microdollars per million tokens. Null means unknown.
+        Reference prices are for comparison only. Explicit routes require an endpoint pin.
+        Overflow routes are scheduler-only.
         Check workspace scope, overflow rules and context first.
         Increase offset to page through results.
         """
@@ -329,7 +331,10 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
 
     @register("get_job_status", READ_LOCAL)
     def job_status(job_id: JobId) -> JobDetail:
-        """Read result, check evidence, usage and why the worker chose the endpoint and model."""
+        """Read result, checks, usage, routing and cost estimates in USD microdollars.
+
+        Null means unknown. Reference cost is a comparison, never a charge.
+        """
         authorize(
             "get_job_status",
             workspace=resource_workspace("jobs", job_id),

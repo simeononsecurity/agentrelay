@@ -92,6 +92,7 @@ class Relay:
     def model_catalog(self) -> list[RouteInfo]:
         return [
             RouteInfo(
+                pricing=model_config.pricing(),
                 endpoint=name,
                 model=model,
                 protocol=config.protocol,

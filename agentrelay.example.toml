@@ -14,6 +14,10 @@ priority = 10
 
 [endpoints.local.models."local-coder"]
 context_tokens = 65536
+# Optional USD microdollars per million tokens. Omit unknown rates.
+# input_micros_per_million = 0
+# output_micros_per_million = 0
+# reference = { input_micros_per_million = 250000, output_micros_per_million = 500000 }
 
 [endpoints.alternate]
 base_url = "http://127.0.0.1:8000/v1"
