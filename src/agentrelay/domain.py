@@ -2,7 +2,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, computed_field, field_validator, model_validator
 
-from .config import ModelId, Name, SelectionMode, StrictModel
+from .config import ModelId, Name, Overflow, SelectionMode, StrictModel
 
 Mode = Literal["inspect", "propose", "complete", "combine"]
 Runner = Literal["builtin", "opencode"]
@@ -20,6 +20,7 @@ RouteReason = Literal[
     "lower_utilization",
     "stable_order",
     "benchmark_pass_rate",
+    "capacity_overflow",
 ]
 Status = Literal["queued", "running", "succeeded", "failed", "cancelled", "interrupted"]
 JobId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
@@ -217,6 +218,7 @@ class RouteInfo(BaseModel):
 
 class WorkspaceInfo(BaseModel):
     name: Name
+    overflow: Overflow | None = None
     endpoints: list[Name]
     writable: bool
     commit: str | None = None

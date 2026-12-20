@@ -153,14 +153,25 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
     ) -> list[RouteInfo]:
         """List routes and operator guidance. Lower priority numbers win among available routes.
 
-        Explicit routes require an endpoint pin. Check workspace scope and context first.
+        Explicit routes require an endpoint pin. Overflow routes are scheduler-only.
+        Check workspace scope, overflow rules and context first.
         Increase offset to page through results.
         """
         client = authorize("list_inference_models")
         routes = relay.model_catalog()
         if client is not None:
             endpoints = endpoints_for(client)
-            routes = [route for route in routes if route.endpoint in endpoints]
+            overflow = {
+                (policy.endpoint, model)
+                for name in client.workspaces
+                if (policy := relay.settings.workspaces[name].overflow)
+                for model in policy.models
+            }
+            routes = [
+                route
+                for route in routes
+                if route.endpoint in endpoints or (route.endpoint, route.model) in overflow
+            ]
         if endpoint is not None:
             routes = [route for route in routes if route.endpoint == endpoint]
         return routes[offset : offset + limit]

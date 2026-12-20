@@ -200,10 +200,26 @@ class Worker:
                         )
                     measured = observations[cohort]
                 routes = self.relay.routes(request)
+                overflow = workspace.overflow if workspace else None
+                if request.endpoint or request.model or request.evaluation:
+                    overflow = None
                 if self.settings.worker_endpoints is not None:
+                    # A worker seeing only a subset cannot establish primary saturation.
+                    if overflow and (
+                        overflow.endpoint not in self.settings.worker_endpoints
+                        or any(r.endpoint not in self.settings.worker_endpoints for r in routes)
+                    ):
+                        overflow = None
                     routes = [r for r in routes if r.endpoint in self.settings.worker_endpoints]
                     if not routes:
                         continue
+                extra = []
+                if overflow and time.time() - row["submitted_at"] >= overflow.after_s:
+                    config = self.settings.endpoints[overflow.endpoint]
+                    extra = [
+                        Route(overflow.endpoint, model, config, config.models[model])
+                        for model in overflow.models
+                    ]
                 route, decision, has_credential = select_route(
                     request,
                     routes,
@@ -214,6 +230,7 @@ class Worker:
                     time.monotonic(),
                     evidence=measured,
                     min_samples=policy.min_samples if policy else 3,
+                    overflow=extra,
                 )
                 if not has_credential:
                     if not self.store.distributed:
@@ -223,6 +240,18 @@ class Worker:
                     continue
                 if route is None:
                     continue
+                saturated = []
+                if decision and decision.reason == "capacity_overflow":
+                    for candidate in decision.candidates:
+                        if candidate.state == "capacity":
+                            saturated.append(((candidate.endpoint,), candidate.capacity))
+                        elif candidate.state == "shared_pool_capacity":
+                            members = tuple(
+                                name
+                                for name, cfg in self.settings.endpoints.items()
+                                if cfg.pool == candidate.pool
+                            )
+                            saturated.append((members, candidate.pool_capacity))
                 pool = route.config.pool
                 members = (
                     tuple(
@@ -242,6 +271,8 @@ class Worker:
                     endpoint_limit=route.config.capacity,
                     pool_endpoints=members,
                     pool_limit=self.settings.pools[pool].capacity if pool else None,
+                    saturated=saturated,
+                    min_queue_age=overflow.after_s if overflow and saturated else 0,
                     workspace=request.workspace,
                     workspace_limit=workspace_limit,
                 ):

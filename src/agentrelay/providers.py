@@ -117,6 +117,56 @@ class Provider:
         if self.budget is not None:
             self.budget.settle(counts)
 
+    def overflow_body(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+        # Both runners share this boundary. Do not pass through sandbox routing
+        # extensions, plugins, alternate token fields or model fallback lists.
+        model = body.get("model")
+        if (
+            path != "/chat/completions"
+            or not isinstance(model, str)
+            or self.budget is None
+            or self.endpoint.models.get(model) is not self.budget.model
+        ):
+            raise ProviderError("overflow requires the selected, budgeted chat model")
+        fields = {
+            "model",
+            "messages",
+            "tools",
+            "tool_choice",
+            "temperature",
+            "top_p",
+            "stop",
+            "stream",
+            "n",
+            self.endpoint.openai_token_field,
+        }
+        clean = {name: value for name, value in body.items() if name in fields}
+        tools = clean.get("tools", [])
+        if not isinstance(tools, list) or any(
+            not isinstance(tool, dict) or tool.get("type") != "function" for tool in tools
+        ):
+            raise ProviderError("overflow only supports function tools")
+        if isinstance(body.get("parallel_tool_calls"), bool):
+            clean["parallel_tool_calls"] = body["parallel_tool_calls"]
+        if clean.get("stream") and self.endpoint.openai_stream_usage:
+            clean["stream_options"] = {"include_usage": True}
+        if self.endpoint.direct_openrouter:
+            prices = self.budget.model
+            if prices.input_micros_per_million is None or prices.output_micros_per_million is None:
+                raise ProviderError("overflow requires both model prices")
+            clean["provider"] = {
+                "allow_fallbacks": False,
+                "data_collection": "deny",
+                "require_parameters": True,
+                "max_price": {
+                    "prompt": prices.input_micros_per_million / 1_000_000,
+                    "completion": prices.output_micros_per_million / 1_000_000,
+                    "request": 0,
+                    "image": 0,
+                },
+            }
+        return clean
+
     @asynccontextmanager
     async def stream(
         self,
@@ -144,6 +194,8 @@ class Provider:
 
         content = None
         if body is not None:
+            if self.endpoint.selection == "overflow":
+                body = self.overflow_body(path, body)
             headers["Content-Type"] = "application/json"
             content = json.dumps(body, separators=(",", ":"), allow_nan=False).encode()
             if len(content) > self.endpoint.max_request_bytes:

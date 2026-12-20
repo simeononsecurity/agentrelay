@@ -32,6 +32,7 @@ AgentRelay merges edits to separate lines, runs the same protected check on the 
 | Protected checks | Compares the base and candidate using checks supplied by a trusted image. |
 | Model scorecards | Reports queue time, run time, provider-reported tokens, failures, and check pass rates. Optional benchmark routing uses matched rounds. |
 | Workspace controls | Scopes paths and endpoints, limits concurrent jobs and daily budgets, and expires configured payloads. |
+| [OpenRouter overflow](docs/service-operations.md#openrouter-overflow) | Optional per-workspace model allowlists and spending limits for queued jobs when all primary routes are busy. Off by default. |
 | MCP transports | Serves local stdio or opt-in Streamable HTTP with per-client workspace permissions and audit history. |
 | MCP service image | Run the HTTP listener in Docker with a shared local queue and a separate worker. |
 

@@ -73,7 +73,10 @@ class Relay:
             for name, config in sorted(self.settings.endpoints.items())
             if name in allowed
             and (request.endpoint is None or name == request.endpoint)
-            and (config.selection == "auto" or request.endpoint == name)
+            and (
+                config.selection == "auto"
+                or (config.selection == "explicit" and request.endpoint == name)
+            )
             for model, model_config in sorted(config.models.items())
             if (request.model is None or model == request.model)
             and (request.mode == "complete" or model_config.tools)
@@ -110,6 +113,7 @@ class Relay:
         return [
             WorkspaceInfo(
                 name=name,
+                overflow=workspace.overflow,
                 endpoints=workspace.endpoints,
                 writable=workspace.writable,
                 opencode=workspace.opencode,

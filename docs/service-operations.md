@@ -47,6 +47,86 @@ for a soft preference. Priorities apply across endpoints. Use separate endpoints
 and a shared pool for distinct priorities on the same hardware. Guidance and
 context metadata do not authorize external processing or increase request limits.
 
+## OpenRouter overflow
+
+Overflow defaults to off. Enable only for workspaces approved for external processing.
+Unpinned inspections and proposals, including batch items, send prompts, selected
+source and tool results to the external provider if all conditions below hold.
+
+- The job has waited at least `after_s` seconds since submission.
+- Every automatic primary route has reached its endpoint or shared pool limit.
+- The worker sees all primary routes and the overflow endpoint. No primary has
+  a missing credential or active cooldown on this worker.
+- Worker, workspace, endpoint, pool and daily budget limits admit the request.
+
+A busy primary alone never overrides a pin. Pin a local endpoint to keep a job
+local. Text completions, evaluations, combined checks and failed requests never
+trigger overflow. An unpinned job starts locally as soon as a slot opens.
+Check `get_job_status` for `routing.reason = "capacity_overflow"` and the selected ID.
+
+### Example for one local slot and one external slot
+
+Set `OPENROUTER_API_KEY` only in the worker environment. Use a dedicated key with
+a provider-side spending limit. Replace both occurrences of `vendor/coder` with
+the same tool-capable [model ID](https://openrouter.ai/models). Verify rates first.
+The example reserves an estimated $0.50 per UTC day across the workspace. Rates
+use microdollars per million tokens. Reservations use input bytes and maximum
+output tokens, then reconcile reported usage. Estimates do not guarantee invoices.
+
+```toml
+max_active = 2
+
+[endpoints.local]
+base_url = "http://127.0.0.1:8080/v1"
+capacity = 1
+
+[endpoints.local.models."local-coder"]
+input_micros_per_million = 0
+output_micros_per_million = 0
+
+[endpoints.openrouter]
+base_url = "https://openrouter.ai/api/v1"
+selection = "overflow"
+key_env = "OPENROUTER_API_KEY"
+capacity = 1
+
+# Replace the placeholder and illustrative prices before use.
+[endpoints.openrouter.models."vendor/coder"]
+input_micros_per_million = 1000000
+output_micros_per_million = 2000000
+
+[workspaces.demo]
+path = "./demo"
+include = ["src/*.py"]
+endpoints = ["local"]
+
+[workspaces.demo.budget]
+daily_spend_micros = 500000
+max_concurrent = 2
+
+[workspaces.demo.overflow]
+endpoint = "openrouter"
+models = ["vendor/coder"]
+after_s = 15
+```
+
+Add one model table per approved ID. Each workspace lists its own subset in
+preference order. With capacity one the first ID handles all overflow. Higher
+capacity uses the current number of active overflow jobs as a zero-based list
+index, wrapping at the end. No retries across models. A workspace without
+`overflow` never inherits the policy. Remove the workspace overflow table to
+disable offload. Reconfigure workers and listeners together after draining jobs.
+
+Use literal IDs. Wildcards, OpenRouter auto-selection and plugin suffixes are
+rejected. Direct OpenRouter requests disable provider fallbacks, require parameter
+support and opt out of providers collecting data. AgentRelay sends configured
+token prices as ceilings and sets request and image fee limits to zero. See
+[provider routing](https://openrouter.ai/docs/guides/routing/provider-selection).
+For an HTTPS OpenAI-compatible gateway, set the gateway API root and credential
+variable, and use the exact gateway-listed model IDs. Enforce equivalent privacy,
+cost and model restrictions on the gateway. AgentRelay omits vendor-specific
+provider preferences on gateway requests.
+
 ## Model catalog matching
 
 Configure the exact model ID your endpoint accepts for inference.

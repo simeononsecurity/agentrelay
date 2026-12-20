@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import re
 import tomllib
 from pathlib import Path
 from typing import Annotated, Literal
@@ -13,7 +14,7 @@ from .remote_config import RemoteConfig
 Name = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_-]{0,62}$")]
 ModelId = Annotated[str, Field(min_length=1, max_length=160)]
 EnvName = Annotated[str, Field(pattern=r"^[A-Z_][A-Z0-9_]*$")]
-SelectionMode = Literal["auto", "explicit"]
+SelectionMode = Literal["auto", "explicit", "overflow"]
 CheckArgument = Annotated[str, Field(min_length=1, max_length=2048)]
 PROTECTED_CHECK_DIRECTORY = "/opt/agentrelay-checks"
 
@@ -67,7 +68,25 @@ class Endpoint(StrictModel):
             and not self.allow_insecure_http
         ):
             raise ValueError("HTTP outside loopback requires allow_insecure_http = true")
+        if self.selection == "overflow":
+            if self.protocol != "openai" or not self.key_env or url.scheme != "https":
+                raise ValueError("overflow requires an HTTPS OpenAI-compatible API and key_env")
+            if self.direct_openrouter and url.path.rstrip("/") != "/api/v1":
+                raise ValueError("use the OpenRouter /api/v1 root for overflow")
+            for model in self.models:
+                # Require literal provider/model IDs. Never accept automatic model routers.
+                if (
+                    not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)+(?::free)?", model, re.ASCII)
+                    or (self.direct_openrouter and model.count("/") != 1)
+                    or any(part in {".", ".."} for part in model.split("/"))
+                    or model.lower().split("/")[-2] == "openrouter"
+                ):
+                    raise ValueError("overflow requires exact provider/model IDs")
         return self
+
+    @property
+    def direct_openrouter(self) -> bool:
+        return (urlsplit(self.base_url).hostname or "").rstrip(".") == "openrouter.ai"
 
     def key(self) -> str | None:
         return os.environ.get(self.key_env) if self.key_env else None
@@ -137,9 +156,16 @@ class EvidencePolicy(StrictModel):
     min_samples: int = Field(default=3, ge=2, le=100)
 
 
+class Overflow(StrictModel):
+    endpoint: Name
+    models: list[ModelId] = Field(min_length=1, max_length=100)
+    after_s: int = Field(default=15, ge=0, le=3600)
+
+
 class Workspace(StrictModel):
     path: str
     endpoints: list[Name] = Field(min_length=1, max_length=32)
+    overflow: Overflow | None = None
     include: list[str] = Field(min_length=1, max_length=64)
     exclude: list[str] = Field(default_factory=list, max_length=64)
     writable: bool = False
@@ -255,10 +281,40 @@ class Settings(StrictModel):
                 raise ValueError(
                     f"workspace {name} has unknown endpoints: {', '.join(sorted(missing))}"
                 )
+            self.check_overflow(workspace)
         return self
 
+    def check_overflow(self, workspace: Workspace) -> None:
+        primary = [self.endpoints[name] for name in workspace.endpoints]
+        if any(endpoint.selection == "overflow" for endpoint in primary):
+            raise ValueError("put overflow endpoints in workspace.overflow only")
+        policy = workspace.overflow
+        if policy is None:
+            return
+        endpoint = self.endpoints.get(policy.endpoint)
+        if endpoint is None or endpoint.selection != "overflow":
+            raise ValueError("workspace overflow requires a dedicated overflow endpoint")
+        if len(set(policy.models)) != len(policy.models) or any(
+            name not in endpoint.models or not endpoint.models[name].tools for name in policy.models
+        ):
+            raise ValueError("overflow models must be unique configured tool-capable IDs")
+        local = [
+            model
+            for route in primary
+            if route.selection == "auto"
+            for model in route.models.values()
+            if model.tools
+        ]
+        if not local:
+            raise ValueError("overflow requires an automatic tool-capable primary route")
+        if workspace.budget.daily_spend_micros is None or any(
+            m.input_micros_per_million is None or m.output_micros_per_million is None
+            for m in [*local, *(endpoint.models[name] for name in policy.models)]
+        ):
+            raise ValueError("overflow requires daily_spend_micros and explicit model prices")
+
     def fingerprint(self) -> str:
-        # Order is immaterial because route tie-breaks are explicit.
+        # Ignore mapping order but preserve the workspace overflow preference list.
         policy = self.model_dump(
             exclude={
                 "state_dir",
@@ -291,7 +347,7 @@ class Settings(StrictModel):
                 del workspace["protected_checks"]
             if not any(value is not None for value in workspace["budget"].values()):
                 del workspace["budget"]
-            for field in ("retention_days", "evaluations", "evidence_routing"):
+            for field in ("retention_days", "evaluations", "evidence_routing", "overflow"):
                 if not workspace[field]:
                     del workspace[field]
         canonical = json.dumps(policy, sort_keys=True)

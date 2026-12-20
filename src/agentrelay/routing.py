@@ -30,6 +30,7 @@ def select_route(
     *,
     evidence: Mapping[tuple[str, str], EvidenceSample] | None = None,
     min_samples: int = 3,
+    overflow: list[Route] | None = None,
 ) -> Selection:
     groups: dict[str, list[Route]] = {}
     for route in routes:
@@ -75,6 +76,29 @@ def select_route(
         if state == "available":
             available.extend((model_route, candidate) for model_route in models)
 
+    if (
+        overflow
+        and candidates
+        and request.workspace
+        and request.endpoint is None
+        and request.model is None
+        and request.evaluation is None
+        and all(
+            c.state in {"capacity", "shared_pool_capacity"} and c.cooldown_remaining_s is None
+            for c in candidates
+        )
+    ):
+        # Select separately so price, priority or benchmark scores never displace a primary.
+        # The workspace lists models in preference order for concurrent slots
+        # on one dedicated endpoint. Never retry a failure on another model.
+        slot = occupied.get(overflow[0].endpoint, 0) % len(overflow)
+        extra = select_route(
+            request, [overflow[slot]], occupied, occupied_pools, pools, cooldown_until, now
+        )
+        if extra.route and extra.decision:
+            extra.decision.reason = "capacity_overflow"
+            extra.decision.candidates = candidates + extra.decision.candidates
+            return extra
     if not available:
         return Selection(None, None, has_credential)
     available.sort(

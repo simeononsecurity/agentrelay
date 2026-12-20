@@ -69,6 +69,30 @@ def test_postgres_claim_is_atomic_and_expired_worker_is_fenced(postgres):
     assert not first.claim(job, "fixture", "fixture", worker_id=other)
 
 
+def test_overflow_claim_rechecks_queue_age_and_saturation(postgres):
+    first, second = postgres
+    request = JobRequest(workspace="demo", task="Review the fixture")
+    local, waiting = [first.submit(request, "same", "a" * 40, 10) for _ in range(2)]
+    assert first.claim(local, "local", "fixture", worker_id="one")
+
+    def claim(age):
+        return second.claim(
+            waiting,
+            "cloud",
+            "vendor/coder",
+            worker_id="two",
+            saturated=[(("local", "alias"), 1)],
+            min_queue_age=age,
+        )
+
+    assert not claim(60)
+    first.finish(local, "succeeded", Usage(), worker_id="one", result="done")
+    assert not claim(0)
+    other = first.submit(request, "same", "a" * 40, 10)
+    assert first.claim(other, "alias", "fixture", worker_id="one")
+    assert claim(0)
+
+
 def test_submission_lookup_across_postgres_connections(postgres, tmp_path):
     writer, reader = postgres
     settings = Settings(

@@ -495,7 +495,8 @@ class Store:
     def pending(self) -> list[sqlite3.Row]:
         with self.connect() as conn:
             return conn.execute(
-                "SELECT id, request, fingerprint, commit_sha FROM jobs WHERE status = 'queued' "
+                "SELECT id, request, fingerprint, commit_sha, submitted_at "
+                "FROM jobs WHERE status = 'queued' "
                 "ORDER BY submitted_at, id"
             ).fetchall()
 
@@ -521,12 +522,28 @@ class Store:
         pool_limit: int | None = None,
         workspace: str | None = None,
         workspace_limit: int | None = None,
+        saturated: list[tuple[tuple[str, ...], int]] | None = None,
+        min_queue_age: int = 0,
     ) -> bool:
         with self.connect() as conn:
+            if self.distributed or saturated:
+                conn.execute("BEGIN IMMEDIATE")
+            # Recheck the load under the claim lock. Another worker may have finished
+            # after this worker took its scheduling snapshot.
+            if saturated:
+                for names, minimum in set(saturated):
+                    placeholders = ", ".join("?" for _ in names)
+                    suffix = " FOR UPDATE" if self.distributed else ""
+                    active = conn.execute(
+                        "SELECT id FROM jobs WHERE status = 'running' "
+                        f"AND endpoint IN ({placeholders}) ORDER BY id" + suffix,
+                        names,
+                    ).fetchall()
+                    if len(active) < minimum:
+                        return False
             if self.distributed:
                 if worker_id is None:
                     raise RelayError("a distributed claim requires a worker identity")
-                conn.execute("BEGIN IMMEDIATE")
                 limits = [
                     ("endpoint = ?", (endpoint,), endpoint_limit),
                     ("workspace = ?", (workspace,), workspace_limit),
@@ -548,7 +565,7 @@ class Store:
             change = conn.execute(
                 "UPDATE jobs SET status = 'running', endpoint = ?, model = ?, started_at = ?, "
                 "routing = ?, lease_token = ?, lease_expires = ? "
-                "WHERE id = ? AND status = 'queued'",
+                "WHERE id = ? AND status = 'queued' AND (? = 0 OR submitted_at <= ?)",
                 (
                     endpoint,
                     model,
@@ -557,9 +574,11 @@ class Store:
                     worker_id if self.distributed else None,
                     now + LEASE_SECONDS if self.distributed else None,
                     job_id,
+                    min_queue_age,
+                    now - min_queue_age,
                 ),
             )
-            if self.distributed:
+            if self.distributed or saturated:
                 conn.commit()
             return change.rowcount == 1
 
