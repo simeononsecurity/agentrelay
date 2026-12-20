@@ -17,6 +17,36 @@ ready_max_queue_age_s = 300
 
 Workers publish a heartbeat every five seconds. A queue becomes unready when its oldest waiting job exceeds the configured age. An empty queue still needs a recent heartbeat.
 
+## Choosing a model
+
+Call `list_allowed_workspaces` and `list_inference_models`. Intersect the workspace's
+endpoints with the model list. Read `guidance`, `context_tokens`, tool support and
+credential status. Guidance is operator advice. Never put secrets in this field.
+
+| Choice | Behavior |
+| --- | --- |
+| Omit endpoint and model | Automatic selection favors available routes with lower priority numbers. Capacity and shared pools apply first. |
+| Specify a model | Match the exact ID across eligible automatic endpoints. |
+| Specify both | Pin the exact endpoint and model for this job. A busy pin waits. |
+| Set `selection = "explicit"` on an endpoint | Require a caller to name the endpoint, even if a model ID matches. Automatic jobs and benchmark sweeps skip this route. |
+
+```toml
+[endpoints.specialist]
+base_url = "https://gateway.example.test/v1"
+key_env = "SPECIALIST_API_KEY"
+priority = 900
+selection = "explicit"
+
+[endpoints.specialist.models."org/long-context"]
+context_tokens = 131072
+guidance = "Use for long documents or after an inadequate first review. Public inputs only."
+```
+
+Add the endpoint to the appropriate workspace. Use the default `selection = "auto"`
+for a soft preference. Priorities apply across endpoints. Use separate endpoints
+and a shared pool for distinct priorities on the same hardware. Guidance and
+context metadata do not authorize external processing or increase request limits.
+
 ## Model catalog matching
 
 Configure the exact model ID your endpoint accepts for inference.

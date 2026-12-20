@@ -71,7 +71,9 @@ class Relay:
         return [
             Route(name, model, config, model_config)
             for name, config in sorted(self.settings.endpoints.items())
-            if name in allowed and (request.endpoint is None or name == request.endpoint)
+            if name in allowed
+            and (request.endpoint is None or name == request.endpoint)
+            and (config.selection == "auto" or request.endpoint == name)
             for model, model_config in sorted(config.models.items())
             if (request.model is None or model == request.model)
             and (request.mode == "complete" or model_config.tools)
@@ -92,6 +94,8 @@ class Relay:
                 protocol=config.protocol,
                 capacity=config.capacity,
                 priority=config.priority,
+                selection=config.selection,
+                guidance=model_config.guidance,
                 pool=config.pool,
                 pool_capacity=self.settings.pools[config.pool].capacity if config.pool else None,
                 context_tokens=model_config.context_tokens,

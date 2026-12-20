@@ -2,7 +2,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, computed_field, field_validator, model_validator
 
-from .config import ModelId, Name, StrictModel
+from .config import ModelId, Name, SelectionMode, StrictModel
 
 Mode = Literal["inspect", "propose", "complete", "combine"]
 Runner = Literal["builtin", "opencode"]
@@ -201,6 +201,8 @@ class Patch(BaseModel):
 
 
 class RouteInfo(BaseModel):
+    selection: SelectionMode = "auto"
+    guidance: str | None = None
     endpoint: Name
     model: ModelId
     protocol: Literal["openai", "anthropic"]

@@ -13,6 +13,7 @@ from .remote_config import RemoteConfig
 Name = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_-]{0,62}$")]
 ModelId = Annotated[str, Field(min_length=1, max_length=160)]
 EnvName = Annotated[str, Field(pattern=r"^[A-Z_][A-Z0-9_]*$")]
+SelectionMode = Literal["auto", "explicit"]
 CheckArgument = Annotated[str, Field(min_length=1, max_length=2048)]
 PROTECTED_CHECK_DIRECTORY = "/opt/agentrelay-checks"
 
@@ -22,6 +23,7 @@ class StrictModel(BaseModel):
 
 
 class ModelConfig(StrictModel):
+    guidance: str | None = Field(default=None, min_length=1, max_length=400)
     context_tokens: int | None = Field(default=None, ge=2048, le=10_000_000)
     tools: bool = True
     input_micros_per_million: int | None = Field(default=None, ge=0, le=1_000_000_000)
@@ -36,6 +38,7 @@ class Endpoint(StrictModel):
     capacity: int = Field(default=1, ge=1, le=32)
     pool: Name | None = None
     priority: int = Field(default=100, ge=0, le=1000)
+    selection: SelectionMode = "auto"
     timeout_s: float = Field(default=60, gt=0, le=600)
     max_output_tokens: int = Field(default=2048, ge=128, le=32768)
     max_request_bytes: int = Field(default=100_000, ge=8192, le=1_000_000)
@@ -269,9 +272,13 @@ class Settings(StrictModel):
         if policy["sandbox"] is None:
             del policy["sandbox"]
         for endpoint in policy["endpoints"].values():
+            if endpoint["selection"] == "auto":
+                del endpoint["selection"]
             if not endpoint["openai_stream_usage"]:
                 del endpoint["openai_stream_usage"]
             for model in endpoint["models"].values():
+                # Guidance informs callers but never changes execution policy.
+                del model["guidance"]
                 for field in ("input_micros_per_million", "output_micros_per_million"):
                     if model[field] is None:
                         del model[field]

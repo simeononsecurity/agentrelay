@@ -61,6 +61,9 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         stateless_http=remote,
         json_response=remote,
         instructions=(
+            "Check list_allowed_workspaces and list_inference_models for scope and guidance. "
+            "Lower priority numbers win. Omit endpoint and model for automatic routing, "
+            "or pin both to choose a specific approved route. "
             "Use submit_workspace_job, then get_job_status or wait_for_job. "
             "Use submit_job_batch for independent jobs on one Git commit. "
             "Use get_job_patch to review a proposal and its checks. "
@@ -148,7 +151,11 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         offset: Annotated[int, Field(ge=0, le=3200)] = 0,
         limit: Annotated[int, Field(ge=1, le=100)] = 50,
     ) -> list[RouteInfo]:
-        """List routes by endpoint and model. Increase offset to page through results."""
+        """List routes and operator guidance. Lower priority numbers win among available routes.
+
+        Explicit routes require an endpoint pin. Check workspace scope and context first.
+        Increase offset to page through results.
+        """
         client = authorize("list_inference_models")
         routes = relay.model_catalog()
         if client is not None:
