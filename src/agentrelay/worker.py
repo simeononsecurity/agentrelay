@@ -12,6 +12,7 @@ from uuid import uuid4
 import httpx
 from pydantic import ValidationError
 
+from . import grants, profiles
 from .combined import combine
 from .controls import BudgetExceeded, BudgetMeter
 from .domain import CheckResult, EvidenceSample, JobRequest, ProtectedCheckResult, RelayError, Usage
@@ -316,6 +317,12 @@ class Worker:
                         or request.runner != "builtin"
                     ):
                         raise RelayError("invalid text-only job")
+                elif workspace and workspace.temporary:
+                    grant = grants.read(self.relay, request.workspace, request.grant_id)
+                    if not request.grant_id or grant.commit != commit or request.mode != "inspect":
+                        raise RelayError("invalid temporary inspection")
+                    pinned = workspace.model_copy(update={"path": grant.root, "temporary": False})
+                    snapshot = await Snapshot.open(pinned, commit, False)
                 elif workspace and commit is not None:
                     snapshot = await Snapshot.open(
                         workspace,
@@ -374,7 +381,7 @@ class Worker:
                         result, patch, checks = proposal.text, proposal.patch, proposal.checks
                         protected_checks = proposal.protected_checks
                     else:
-                        result = await self.agent(request, route, provider, snapshot, usage)
+                        result = await self.agent(request, route, provider, snapshot, usage, job_id)
                         patch = await snapshot.patch() if snapshot else None
                 paths = sorted(snapshot.changes) if snapshot else []
         except asyncio.CancelledError:
@@ -457,11 +464,19 @@ class Worker:
         provider: Provider,
         snapshot: Snapshot | None,
         usage: Usage,
+        job_id: str,
     ) -> str:
         tools = snapshot.specs() if snapshot else []
         system = CODING_SYSTEM if snapshot else COMPLETE_SYSTEM
         messages: list[dict[str, Any]] = [{"role": "user", "content": request.task}]
+        suffix = ""
+        if request.assignment:
+            system, messages, suffix = await profiles.prepare(
+                self.store, self.settings, job_id, request
+            )
         for _ in range(self.settings.max_turns if snapshot else 1):
+            if request.grant_id:
+                grants.read(self.relay, request.workspace, request.grant_id)
             usage.requests += 1
             try:
                 turn = await provider.turn(route.model, system, messages, tools)
@@ -475,14 +490,20 @@ class Worker:
             counts = (turn.input_tokens, turn.output_tokens)
             provider.settle_budget(counts)
             record_usage(usage, counts)
+            if request.grant_id:
+                grants.read(self.relay, request.workspace, request.grant_id)
             if not turn.calls:
                 if not turn.text.strip():
                     raise RelayError("model returned an empty result")
-                if len(turn.text) > 40_000:
+                if len(turn.text) + len(suffix) > 40_000:
                     raise RelayError("model result exceeds the text limit")
-                return turn.text
+                return turn.text + suffix
             if snapshot is None:
                 raise RelayError("model attempted to call tools during text-only completion")
-            results = [await invoke(snapshot, call) for call in turn.calls]
+            results = []
+            for call in turn.calls:
+                if request.grant_id:
+                    grants.read(self.relay, request.workspace, request.grant_id)
+                results.append(await invoke(snapshot, call))
             provider.append_results(messages, turn, results)
         raise RelayError("job reached its turn limit; submit a narrower task")

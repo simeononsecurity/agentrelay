@@ -11,6 +11,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
+from . import grants
 from .batches import BatchRequest, BatchService
 from .config import load_settings
 from .controls import budget_status
@@ -35,6 +36,12 @@ def parse_args() -> argparse.Namespace:
         listener.add_argument(
             "--canonical-only", action="store_true", help="omit compatibility tool aliases"
         )
+    grant = commands.add_parser("grant-repository", help="replace a temporary inspection grant")
+    grant.add_argument("workspace")
+    grant.add_argument("root", type=Path)
+    grant.add_argument("--minutes", type=int, default=30)
+    revoke = commands.add_parser("revoke-repository", help="revoke a temporary inspection grant")
+    revoke.add_argument("workspace")
     commands.add_parser("expire-payloads", help="run configured retention now")
     commands.add_parser("worker", help="dispatch queued jobs")
     probe = commands.add_parser("check", help="probe configured model catalogs")
@@ -45,6 +52,7 @@ def parse_args() -> argparse.Namespace:
     submit = commands.add_parser("submit", help="queue a task and print the job as JSON")
     submit.add_argument("task", help="task text, or - to read stdin")
     submit.add_argument("--workspace")
+    submit.add_argument("--grant-id")
     submit.add_argument("--runner", choices=["builtin", "opencode"], default="builtin")
     submit.add_argument("--mode", choices=["complete", "inspect", "propose"], default="inspect")
     submit.add_argument("--endpoint")
@@ -135,6 +143,11 @@ def dispatch(relay: Relay, args: argparse.Namespace) -> int:
     if args.command not in {"expire-payloads", "mcp-http", "mcp", "worker"}:
         relay.sweep_retention()
     match args.command:
+        case "grant-repository":
+            grant = asyncio.run(grants.issue(relay, args.workspace, args.root, args.minutes))
+            print(grant.model_dump_json(indent=2))
+        case "revoke-repository":
+            grants.revoke(relay, args.workspace)
         case "expire-payloads":
             print(json.dumps({"expired": expire_payloads(relay.store, relay.settings)}))
         case "mcp":
@@ -157,6 +170,7 @@ def dispatch(relay: Relay, args: argparse.Namespace) -> int:
                 mode=args.mode,
                 workspace=args.workspace,
                 runner=args.runner,
+                grant_id=args.grant_id,
                 model=args.model,
                 endpoint=args.endpoint,
                 request_id=args.request_id,

@@ -186,7 +186,22 @@ class Overflow(StrictModel):
     after_s: int = Field(default=15, ge=0, le=3600)
 
 
+Role = Literal["researcher", "document", "analyst", "reviewer", "architect", "reasoner"]
+Source = Literal["wikipedia", "crossref"]
+
+
+class Profile(StrictModel):
+    role: Role
+    instructions: str = Field(default="", max_length=1500)
+
+
 class Workspace(StrictModel):
+    profiles: list[Name] = Field(default_factory=list, max_length=32)
+    research_sources: list[Source] = Field(default_factory=list, max_length=2)
+    allow_pdf: bool = False
+    allow_analysis: bool = False
+    session_turns: int = Field(default=0, ge=0, le=12)
+    temporary: bool = False
     text_only: bool = False
     path: str | None = None
     endpoints: list[Name] = Field(min_length=1, max_length=32)
@@ -206,11 +221,17 @@ class Workspace(StrictModel):
 
     @model_validator(mode="after")
     def check_patterns(self) -> "Workspace":
-        if self.text_only:
+        if len(set(self.profiles)) != len(self.profiles):
+            raise ValueError("duplicate workspace profile")
+        if self.session_turns and not self.retention_days:
+            raise ValueError("sessions require a retention period")
+        if self.text_only or self.temporary:
+            if self.text_only and self.temporary:
+                raise ValueError("temporary repositories cannot be text-only")
             if (
                 self.path is not None
-                or self.include
-                or self.exclude
+                or (self.text_only and (self.include or self.exclude))
+                or (self.temporary and not self.include)
                 or self.writable
                 or self.opencode
                 or self.checks
@@ -219,9 +240,17 @@ class Workspace(StrictModel):
                 or self.evaluations
                 or self.evidence_routing
             ):
-                raise ValueError("text-only workspaces forbid repository and overflow settings")
+                raise ValueError("invalid text-only or temporary workspace permissions")
         elif not self.path or not self.include:
             raise ValueError("repository workspaces require path and include")
+        if not self.text_only and (
+            self.profiles
+            or self.research_sources
+            or self.allow_pdf
+            or self.allow_analysis
+            or self.session_turns
+        ):
+            raise ValueError("agent profiles require a text-only workspace")
         for pattern in self.include + self.exclude:
             if (
                 not pattern
@@ -242,6 +271,7 @@ class Pool(StrictModel):
 
 
 class Settings(StrictModel):
+    profiles: dict[Name, Profile] = Field(default_factory=dict, max_length=64)
     state_dir: str = ".agentrelay"
     max_active: int = Field(default=8, ge=1, le=64)
     max_queue: int = Field(default=100, ge=1, le=1000)
@@ -250,6 +280,7 @@ class Settings(StrictModel):
     cooldown_s: float = Field(default=10, ge=0, le=300)
     endpoints: dict[Name, Endpoint] = Field(min_length=1, max_length=32)
     sandbox: Sandbox | None = None
+    profile_sandbox: Sandbox | None = None
     remote: RemoteConfig | None = None
     postgres_dsn_env: EnvName | None = None
     worker_endpoints: list[Name] | None = Field(default=None, max_length=32)
@@ -302,6 +333,14 @@ class Settings(StrictModel):
                         "remote bearer tokens and inference provider keys must be distinct"
                     )
         for name, workspace in self.workspaces.items():
+            if set(workspace.profiles) - self.profiles.keys():
+                raise ValueError("unknown agent profile")
+            if workspace.temporary and self.postgres_dsn_env:
+                raise ValueError("temporary repositories require local SQLite workers")
+            if (workspace.allow_pdf or workspace.allow_analysis) and (
+                not self.profile_sandbox or not is_image_id(self.profile_sandbox.image)
+            ):
+                raise ValueError("profile processing requires a pinned sandbox image ID")
             if workspace.evaluations and not (workspace.protected_checks and workspace.writable):
                 raise ValueError(
                     f"workspace {name} requires protected checks and proposals for evaluations"
@@ -366,6 +405,10 @@ class Settings(StrictModel):
                 "worker_runners",
             }
         )
+        if not policy["profile_sandbox"]:
+            del policy["profile_sandbox"]
+        if not policy["profiles"]:
+            del policy["profiles"]
         if policy["sandbox"] is None:
             del policy["sandbox"]
         for endpoint in policy["endpoints"].values():
@@ -381,6 +424,16 @@ class Settings(StrictModel):
                     if model[field] is None:
                         del model[field]
         for workspace in policy["workspaces"].values():
+            for key in (
+                "profiles",
+                "session_turns",
+                "research_sources",
+                "allow_pdf",
+                "allow_analysis",
+                "temporary",
+            ):
+                if not workspace[key]:
+                    del workspace[key]
             if not workspace["text_only"]:
                 del workspace["text_only"]
             if not workspace["opencode"]:

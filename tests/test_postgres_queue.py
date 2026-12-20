@@ -48,6 +48,47 @@ def postgres(tmp_path):
             admin.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
 
 
+def test_postgres_session_checks_across_workers(postgres):
+    from agentrelay.profiles import history
+
+    a, b = postgres
+    settings = Settings.model_validate(
+        {
+            "endpoints": {"local": {"base_url": "https://example.invalid", "models": {"m": {}}}},
+            "profiles": {"reasoner": {"role": "reasoner"}},
+            "workspaces": {
+                "general": {
+                    "text_only": True,
+                    "endpoints": ["local"],
+                    "profiles": ["reasoner"],
+                    "session_turns": 1,
+                    "retention_days": 1,
+                }
+            },
+        }
+    )
+    request = JobRequest(
+        mode="complete",
+        task="first",
+        workspace="general",
+        assignment={"profile": "reasoner"},
+        endpoint="local",
+        model="m",
+    )
+    first = a.submit(request, settings.fingerprint(), None, 10, owner="one")
+    assert a.claim(first, "local", "m", worker_id="test")
+    a.finish(first, "succeeded", Usage(), result="answer", worker_id="test")
+    follow = JobRequest(
+        mode="complete",
+        task="next",
+        workspace="general",
+        assignment={"profile": "reasoner", "parent_job_id": first},
+        endpoint="local",
+        model="m",
+    )
+    assert history(b, settings, follow, "one")[-1]["content"] == "answer"
+
+
 def test_postgres_text_reports_and_private_listing(postgres):
     a, b = postgres
     for who in ("one", "two"):

@@ -80,6 +80,7 @@ jobs:
       - name: Build the sandbox and protected-check fixture
         run: |
           docker build --file Dockerfile.sandbox --tag agentrelay-sandbox:2.6.4 .
+          docker build --file Dockerfile.profiles --tag agentrelay-profiles:local .
           docker build --tag agentrelay-protected-smoke:local tests/fixtures/protected
       - name: Test sandboxed inference, protected checks, and combined patches
         env:
@@ -87,7 +88,7 @@ jobs:
           AGENTRELAY_PROTECTED_SMOKE_IMAGE: agentrelay-protected-smoke:local
         run: |
           uv run --locked pytest --basetemp "$RUNNER_TEMP/agentrelay-smoke" \
-            tests/test_docker_smoke.py tests/test_combined.py
+            tests/test_docker_smoke.py tests/test_combined.py tests/test_profiles.py
 
   postgres:
     name: PostgreSQL worker leases

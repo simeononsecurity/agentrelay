@@ -105,6 +105,8 @@ daily_tokens = 50000
 
 def test_authenticated_isolation_and_purpose(tmp_path, monkeypatch):
     data = setup(tmp_path)
+    data["profiles"] = {"reviewer": {"role": "reviewer"}}
+    data["workspaces"]["general"]["profiles"] = ["reviewer"]
     data["workspaces"]["another"] = dict(data["workspaces"]["general"])
     tokens = {}
     clients = {}
@@ -206,7 +208,18 @@ def test_authenticated_isolation_and_purpose(tmp_path, monkeypatch):
                 assert report["skipped_by_reason"] == {"privacy_restriction": 1}
                 assert (await call(a, "get_delegation_report", workspace="demo"))["test_jobs"] == 2
                 assert len((await call(a, "list_recent_jobs"))["jobs"]) == 6
+                profiles = await call(a, "list_agent_profiles", workspace="general")
+                assert profiles["result"][0]["role"] == "reviewer"
+                profile_args = {
+                    "workspace": "general",
+                    "task": "review",
+                    "purpose": "test",
+                    "assignment": {"profile": "reviewer", "review_text": "SANITIZED_SAMPLE"},
+                }
+                review = await call(a, "submit_profile_job", **profile_args)
+                assert review["profile"] == "reviewer" and review["purpose"] == "test"
             async with connect("bob") as b:
+                await denied(b, "get_job_status", job_id=review["id"])
                 for tool in (
                     "get_job_status",
                     "get_job_patch",
@@ -229,6 +242,7 @@ def test_authenticated_isolation_and_purpose(tmp_path, monkeypatch):
                     await denied(s, "submit_text_completion", task="x")
                     if name != "multi":
                         await denied(s, "record_delegation_skip", **skip)
+                        await denied(s, "submit_profile_job", **profile_args)
                     else:
                         assert (
                             await call(s, "submit_text_completion", workspace="another", task="x")

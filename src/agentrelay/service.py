@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 import httpx
 
+from . import grants
 from .config import Endpoint, ModelConfig, Settings
 from .domain import (
     JobDetail,
@@ -49,6 +50,8 @@ class Relay:
             workspace = self.settings.workspaces.get(request.workspace)
             if workspace is None:
                 raise RelayError("unknown workspace; use list_workspaces")
+            if workspace.temporary != bool(request.grant_id):
+                raise RelayError("temporary repository inspection requires a current grant_id")
             if workspace.text_only != (request.mode == "complete"):
                 raise RelayError("text completions require a text-only workspace and vice versa")
             if request.mode == "propose" and not workspace.writable:
@@ -113,10 +116,16 @@ class Relay:
         ]
 
     def workspaces(self) -> list[WorkspaceInfo]:
+        from .profiles import catalog
+
         return [
             WorkspaceInfo(
                 name=name,
                 text_only=workspace.text_only,
+                temporary=workspace.temporary,
+                profiles=[x.name for x in catalog(self.settings, name)]
+                if workspace.text_only
+                else [],
                 overflow=workspace.overflow,
                 endpoints=workspace.endpoints,
                 writable=workspace.writable,
@@ -149,7 +158,14 @@ class Relay:
         if not self.routes(request):
             raise RelayError("no configured route matches; check model, endpoint and workspace")
         commit = None
-        if request.workspace and request.mode != "complete":
+        if request.assignment:
+            from .profiles import history, validate
+
+            validate(self.settings, request)
+            history(self.store, self.settings, request, owner)
+        if request.grant_id:
+            commit = grants.read(self, request.workspace, request.grant_id).commit
+        elif request.workspace and request.mode != "complete":
             commit = await current_commit(self.settings.workspaces[request.workspace])
         job_id = self.store.submit(
             request, self.fingerprint, commit, self.settings.max_queue, owner=owner

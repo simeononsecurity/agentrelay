@@ -19,6 +19,9 @@ Workers publish a heartbeat every five seconds. A queue becomes unready when its
 
 ## Text-only delegation
 
+For specialized roles, follow the [profile and session guide](profiles.md).
+Plain text completions keep the following restrictions even with profiles enabled.
+
 Use an opt-in workspace for reasoning, summarizing supplied research and
 reviewing sanitized excerpts. No checkout, files, shell, browsing, patches,
 OpenCode, benchmarks or automatic overflow are available. The model provider

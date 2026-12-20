@@ -7,6 +7,7 @@ from mcp.server.fastmcp import Context, FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
+from . import grants, profiles
 from .batches import BatchId, BatchItem, BatchReport, BatchRequest, BatchService
 from .config import ModelId, Name
 from .controls import BudgetStatus, budget_status
@@ -19,6 +20,7 @@ from .delegation import (
     record_skip,
 )
 from .domain import (
+    Assignment,
     JobDetail,
     JobId,
     JobProgress,
@@ -75,7 +77,8 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
             "or pin both to choose a specific approved route. "
             "Use submit_workspace_job, then get_job_status or wait_for_job. "
             "For sanitized reasoning without repository access choose a text_only workspace "
-            "and submit_text_completion. Supply sources because text jobs have no tools. "
+            "and submit_text_completion. For specialized roles use list_agent_profiles then "
+            "submit_profile_job. Use get_repository_grant before temporary inspection. "
             "Use purpose=test for validation. Report a skipped delegation with "
             "record_delegation_skip and a reason code only. "
             "Use submit_job_batch for independent jobs on one Git commit. "
@@ -137,7 +140,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         if client is None:
             return None
         config = relay.settings.workspaces.get(workspace) if workspace else None
-        if config and config.text_only:
+        if config and (config.text_only or config.temporary):
             return client.owner or "text:" + client.id
         return client.owner
 
@@ -216,12 +219,14 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
 
     @register("list_allowed_workspaces", READ_LOCAL)
     async def list_workspaces() -> list[WorkspaceInfo]:
-        """List approved workspaces. Text-only workspaces have no files, tools or commit."""
+        """List permissions. Text-only workspaces have no repository. Check profile grants."""
         client = await asyncio.to_thread(authorize, "list_allowed_workspaces")
         visible = [
             item for item in relay.workspaces() if client is None or item.name in client.workspaces
         ]
-        await asyncio.gather(*(resolve_head(item) for item in visible if not item.text_only))
+        await asyncio.gather(
+            *(resolve_head(item) for item in visible if not item.text_only and not item.temporary)
+        )
         return visible
 
     @register("check_inference_endpoint", READ_PROVIDER)
@@ -301,9 +306,10 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         model: ModelId | None = None,
         request_id: RequestId | None = None,
         runner: Runner = "builtin",
+        grant_id: JobId | None = None,
         purpose: Purpose = "work",
     ) -> JobDetail:
-        """Inspect or propose a patch using the built-in tools or approved OpenCode sandbox."""
+        """Inspect or propose a patch. Temporary workspaces require grant_id and inspect mode."""
         client = authorize("submit_workspace_job", workspace=workspace, scoped=True, right="submit")
         return await relay.submit(
             JobRequest(
@@ -311,12 +317,57 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
                 workspace=workspace,
                 mode=mode,
                 runner=runner,
+                grant_id=grant_id,
                 purpose=purpose_for(request_id, purpose),
                 endpoint=endpoint,
                 model=model,
                 request_id=scoped_key(client, workspace, request_id),
             ),
-            owner=client.owner if client else None,
+            owner=owner_for(client, workspace),
+        )
+
+    @register("get_repository_grant", READ_LOCAL)
+    def get_repository_grant(workspace: Name) -> grants.GrantInfo:
+        """Read a temporary inspection grant, pinned commit and expiry. No local paths."""
+        authorize("get_repository_grant", workspace=workspace, scoped=True)
+        return grants.read(relay, workspace).public()
+
+    @register("list_agent_profiles", READ_LOCAL)
+    def list_agent_profiles(workspace: Name) -> list[profiles.ProfileInfo]:
+        """List permitted roles, public sources, PDF capability and history limits."""
+        authorize("list_agent_profiles", workspace=workspace, scoped=True)
+        return profiles.catalog(relay.settings, workspace)
+
+    @register("submit_profile_job", QUEUE_JOB)
+    async def submit_profile_job(
+        workspace: Name,
+        task: Task,
+        assignment: Assignment,
+        request_id: RequestId | None = None,
+        endpoint: Name | None = None,
+        model: ModelId | None = None,
+        purpose: Purpose = "work",
+    ) -> JobDetail:
+        """Run a listed profile. Supply assignment.profile and the role's input.
+
+        Researcher sends public_query to the approved source. Document accepts document_text
+        or pdf_base64. Analyst processes numeric values. Reviewer critiques review_text.
+        Architect and reasoner use task alone. To continue, set assignment.parent_job_id,
+        reuse the same profile, purpose, endpoint and model. Attachments are not replayed.
+        """
+        client = authorize("submit_profile_job", workspace=workspace, scoped=True, right="submit")
+        return await relay.submit(
+            JobRequest(
+                task=task,
+                mode="complete",
+                workspace=workspace,
+                assignment=assignment,
+                purpose=purpose_for(request_id, purpose),
+                endpoint=endpoint,
+                model=model,
+                request_id=scoped_key(client, workspace, request_id),
+            ),
+            owner=owner_for(client, workspace),
         )
 
     @register("submit_text_completion", QUEUE_JOB)
@@ -529,6 +580,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
                 name: owner_for(client, name)
                 for name in client.workspaces
                 if relay.settings.workspaces[name].text_only
+                or relay.settings.workspaces[name].temporary
             }
             if client
             else None,

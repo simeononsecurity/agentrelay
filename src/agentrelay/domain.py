@@ -2,7 +2,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, computed_field, field_validator, model_validator
 
-from .config import ModelId, ModelPricing, Name, Overflow, SelectionMode, StrictModel
+from .config import ModelId, ModelPricing, Name, Overflow, SelectionMode, Source, StrictModel
 
 Mode = Literal["inspect", "propose", "complete", "combine"]
 Runner = Literal["builtin", "opencode"]
@@ -33,7 +33,22 @@ class RelayError(RuntimeError):
     """An actionable failure safe to display to a local MCP client."""
 
 
+class Assignment(StrictModel):
+    profile: Name
+    parent_job_id: JobId | None = None
+    document_text: str | None = Field(default=None, min_length=1, max_length=48000)
+    pdf_base64: str | None = Field(default=None, min_length=8, max_length=2800000)
+    review_text: str | None = Field(default=None, min_length=1, max_length=32000)
+    public_query: str | None = Field(default=None, min_length=1, max_length=256)
+    source: Source | None = None
+    values: list[Annotated[float, Field(ge=-1e100, le=1e100, allow_inf_nan=False)]] | None = Field(
+        default=None, min_length=1, max_length=5000
+    )
+
+
 class JobRequest(StrictModel):
+    assignment: Assignment | None = Field(default=None, exclude_if=lambda v: v is None)
+    grant_id: JobId | None = Field(default=None, exclude_if=lambda v: v is None)
     task: Task
     purpose: Purpose = "work"
     runner: Runner = "builtin"
@@ -55,6 +70,10 @@ class JobRequest(StrictModel):
 
     @model_validator(mode="after")
     def check_workspace(self) -> "JobRequest":
+        if self.assignment and (not self.workspace or self.mode != "complete"):
+            raise ValueError("profile jobs require a text workspace")
+        if self.grant_id and (self.mode != "inspect" or self.runner != "builtin"):
+            raise ValueError("temporary grants permit only built-in inspection")
         if self.workspace is None and self.mode != "complete":
             raise ValueError("repository jobs require a workspace")
         if self.mode == "combine":
@@ -154,6 +173,9 @@ class RouteDecision(BaseModel):
 
 
 class JobDetail(JobSummary):
+    profile: Name | None = None
+    parent_job_id: JobId | None = None
+    grant_id: JobId | None = None
     runner: Runner = "builtin"
     checks: list[CheckResult] = Field(default_factory=list)
     protected_checks: list[ProtectedCheckResult] = Field(default_factory=list)
@@ -236,6 +258,8 @@ class RouteInfo(BaseModel):
 
 
 class WorkspaceInfo(BaseModel):
+    temporary: bool = False
+    profiles: list[Name] = Field(default_factory=list)
     text_only: bool = False
     name: Name
     overflow: Overflow | None = None

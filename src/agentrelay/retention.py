@@ -55,7 +55,9 @@ def expire_payloads(store: "Store", settings: "Settings", now: float | None = No
                     WHERE id = ?
                     """,
                     (
-                        request.model_copy(update={"task": EXPIRED}).model_dump_json(
+                        request.model_copy(
+                            update={"task": EXPIRED, "assignment": None}
+                        ).model_dump_json(
                             exclude={"purpose"}
                             if "purpose" not in request.model_fields_set
                             else set()

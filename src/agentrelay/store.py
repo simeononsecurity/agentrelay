@@ -431,6 +431,9 @@ class Store:
             values["routing"] = RouteDecision.model_validate_json(values["routing"])
         return JobDetail(
             **values,
+            profile=request.assignment.profile if request.assignment else None,
+            parent_job_id=request.assignment.parent_job_id if request.assignment else None,
+            grant_id=request.grant_id,
             runner=request.runner,
             source_job_ids=request.source_job_ids,
             evaluation=request.evaluation,

@@ -42,8 +42,16 @@ context_tokens = 32768
 # For repository-independent work, see docs/service-operations.md.
 # Grant only the intended remote client access to "general".
 #
+# See docs/profiles.md for all roles, offline PDF and numeric processing,
+# public search and temporary repository grants.
+# [profiles.critic]
+# role = "reviewer"
+# instructions = "Rank findings by impact and cite supporting evidence."
+#
 # [workspaces.general]
 # text_only = true
+# profiles = ["critic"]
+# session_turns = 4
 # endpoints = ["local"]
 # retention_days = 1
 # [workspaces.general.budget]
