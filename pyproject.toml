@@ -1,6 +1,6 @@
 [project]
 name = "agentrelay"
-version = "0.8.0.dev0"
+version = "0.8.0"
 description = "Local-first MCP delegation across multiple model endpoints"
 readme = "README.md"
 requires-python = ">=3.12,<3.16"

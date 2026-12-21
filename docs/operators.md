@@ -1,6 +1,6 @@
 # Operating AgentRelay
 
-These commands target the development version after 0.7.1. Drain jobs, stop old processes and back up the queue before upgrading. The worker and MCP listener upgrade database schema 5 to 6 on startup. Upgrade both together and refresh MCP discovery. Restore the backup before rolling back to 0.7.1. The dashboard never migrates storage.
+These commands require AgentRelay 0.8.0 or later. Drain jobs, stop old processes and back up the queue before upgrading. The worker and MCP listener upgrade database schema 5 to 6 on startup. Upgrade both together and refresh MCP discovery. Restore the backup before rolling back to 0.7.1. The dashboard never migrates storage.
 
 ## Activity dashboard
 

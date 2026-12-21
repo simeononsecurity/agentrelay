@@ -4,6 +4,7 @@
 
 | Version | Highlights | Upgrade guide |
 | --- | --- | --- |
+| [0.8.0](release-0.8.md) | Optional dashboard, routing advice, required lookups, MCP health and snapshot sync | [Upgrade the queue](release-0.8.md#upgrade) |
 | [0.7.1](release-0.7.1.md) | Repository documentation tools, exact URL host restrictions, Unix sockets and missing lookup warnings | [Check existing aliases](release-0.7.1.md#upgrade) |
 | [0.7.0](release-0.7.md) | Delegated MCP tools, per-job audit history and versioned HTTP identification | [Review tool grants](release-0.7.md#upgrade) |
 | [0.6.0](release-0.6.md) | Profiles, vision, embeddings, routing health and delegation reports | [Configure profiles](release-0.6.md#upgrade) |
