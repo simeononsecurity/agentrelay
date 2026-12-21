@@ -102,6 +102,15 @@ def catalog_ids(payload: dict[str, Any], endpoint: Endpoint) -> set[str]:
     return served
 
 
+def endpoint_client(endpoint: Endpoint, transport: httpx.AsyncBaseTransport | None = None):
+    limits = httpx.Limits(max_connections=endpoint.capacity)
+    if endpoint.unix_socket and transport is None:
+        transport = httpx.AsyncHTTPTransport(
+            uds=endpoint.unix_socket, trust_env=False, limits=limits
+        )
+    return httpx.AsyncClient(transport=transport, trust_env=False, limits=limits)
+
+
 class Provider:
     def __init__(
         self,
@@ -211,10 +220,11 @@ class Provider:
                 if self.endpoint.protocol == "anthropic"
                 else self.endpoint.openai_token_field
             )
-            requested = body.get(token_field)
+            embedding = path == "/embeddings"
+            requested = 0 if embedding else body.get(token_field)
             if (
                 type(requested) is not int
-                or not 1 <= requested <= self.endpoint.max_output_tokens
+                or not (0 if embedding else 1) <= requested <= self.endpoint.max_output_tokens
                 or type(body.get("n", 1)) is not int
                 or body.get("n", 1) != 1
             ):

@@ -21,6 +21,8 @@ from .delegation import (
 )
 from .domain import (
     Assignment,
+    EmbeddingText,
+    EmbeddingTexts,
     JobDetail,
     JobId,
     JobProgress,
@@ -36,6 +38,7 @@ from .domain import (
     Status,
     SubmissionLookup,
     Task,
+    TopK,
     WorkspaceInfo,
 )
 from .evidence import EvaluationReport, evaluation_report, submit_evaluation
@@ -81,6 +84,8 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
             "For sanitized reasoning without repository access choose a text_only workspace "
             "and submit_text_completion. For specialized roles use list_agent_profiles then "
             "submit_profile_job. Use get_repository_grant before temporary inspection. "
+            "For embeddings or ranking check list_agent_profiles for create_embeddings, "
+            "semantic_search and find_similar_jobs. All three return job IDs. "
             "Use purpose=test for validation. Report a skipped delegation with "
             "record_delegation_skip and a reason code only. "
             "Use submit_job_batch for independent jobs on one Git commit. "
@@ -190,6 +195,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         Compare pricing in USD microdollars per million tokens. Null means unknown.
         Reference prices are for comparison only. Explicit routes require an endpoint pin.
         Overflow routes are scheduler-only. Only vision=true accepts image profile jobs.
+        Non-null embedding_dimensions marks embedding-only models. Never use them for chat.
         Check workspace scope, overflow rules and context first.
         Increase offset to page through results.
         """
@@ -387,6 +393,71 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
                 request_id=scoped_key(client, workspace, request_id),
             ),
             owner=owner_for(client, workspace),
+        )
+
+    async def submit_vectors(action, workspace, task, texts, top_k, request_id, purpose):
+        client = authorize(action, workspace=workspace, scoped=True, right="submit")
+        if not any(
+            p.name == action and p.role == action
+            for p in profiles.catalog(relay.settings, workspace)
+        ):
+            raise RelayError("enable the matching embedding profile in this workspace")
+        return await relay.submit(
+            JobRequest(
+                task=task,
+                mode="complete",
+                workspace=workspace,
+                assignment=Assignment(profile=action, texts=texts, top_k=top_k),
+                purpose=purpose_for(request_id, purpose),
+                request_id=scoped_key(client, workspace, request_id),
+            ),
+            owner=owner_for(client, workspace),
+        )
+
+    @register("create_embeddings", QUEUE_JOB)
+    async def create_embeddings(
+        workspace: Name,
+        texts: EmbeddingTexts,
+        request_id: RequestId | None = None,
+        purpose: Purpose = "work",
+    ) -> JobDetail:
+        """Queue 1-8 texts for embedding. Read ordered vectors in get_job_status result JSON.
+
+        Up to 4096 characters each and 8192 total vector elements. Use semantic_search
+        when only rankings are needed. Inputs and results follow workspace retention.
+        """
+        return await submit_vectors(
+            "create_embeddings", workspace, texts[0], texts[1:] or None, None, request_id, purpose
+        )
+
+    @register("semantic_search", QUEUE_JOB)
+    async def semantic_search(
+        workspace: Name,
+        query: EmbeddingText,
+        texts: EmbeddingTexts,
+        top_k: TopK = 3,
+        request_id: RequestId | None = None,
+        purpose: Purpose = "work",
+    ) -> JobDetail:
+        """Rank supplied texts by cosine. Read zero-based indexes and scores via get_job_status."""
+        return await submit_vectors(
+            "semantic_search", workspace, query, texts, top_k, request_id, purpose
+        )
+
+    @register("find_similar_jobs", QUEUE_JOB)
+    async def find_similar_jobs(
+        workspace: Name,
+        query: EmbeddingText,
+        top_k: TopK = 3,
+        request_id: RequestId | None = None,
+        purpose: Purpose = "work",
+    ) -> JobDetail:
+        """Rank up to eight of your recent successful plain-text tasks for the same purpose.
+
+        Sends task prefixes to the configured embedder. Read IDs and scores via get_job_status.
+        """
+        return await submit_vectors(
+            "find_similar_jobs", workspace, query, None, top_k, request_id, purpose
         )
 
     @register("submit_text_completion", QUEUE_JOB)

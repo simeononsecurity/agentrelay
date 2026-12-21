@@ -29,6 +29,9 @@ Status = Literal["queued", "running", "succeeded", "failed", "cancelled", "inter
 JobId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
 RequestId = Annotated[str, Field(pattern=r"^[A-Za-z0-9._:-]{1,128}$")]
 Task = Annotated[str, Field(min_length=1, max_length=16_000)]
+EmbeddingText = Annotated[str, Field(min_length=1, max_length=4096)]
+EmbeddingTexts = Annotated[list[EmbeddingText], Field(min_length=1, max_length=8)]
+TopK = Annotated[int, Field(ge=1, le=8)]
 
 
 class RelayError(RuntimeError):
@@ -36,6 +39,8 @@ class RelayError(RuntimeError):
 
 
 class Assignment(StrictModel):
+    texts: EmbeddingTexts | None = Field(default=None, exclude_if=lambda v: v is None)
+    top_k: TopK | None = Field(default=None, exclude_if=lambda v: v is None)
     profile: Name
     parent_job_id: JobId | None = None
     document_text: str | None = Field(default=None, min_length=1, max_length=48000)
@@ -275,6 +280,7 @@ class ModelHealth(BaseModel):
 
 
 class RouteInfo(BaseModel):
+    embedding_dimensions: int | None = None
     vision: bool = False
     gpu_admission: Admission = "unknown"
     active: int = 0

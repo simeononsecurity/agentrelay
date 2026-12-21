@@ -2,9 +2,7 @@ import asyncio
 import time
 from dataclasses import dataclass
 
-import httpx
-
-from . import grants
+from . import embeddings, grants
 from .config import Endpoint, ModelConfig, Settings
 from .domain import (
     JobDetail,
@@ -14,7 +12,7 @@ from .domain import (
     RouteInfo,
     WorkspaceInfo,
 )
-from .providers import Provider
+from .providers import Provider, endpoint_client
 from .retention import expire_payloads
 from .store import Store
 from .workspace import current_commit
@@ -48,6 +46,7 @@ class Relay:
             self.settings.profiles.get(request.assignment.profile) if request.assignment else None
         )
         needs_vision = profile is not None and profile.role == "vision"
+        needs_embeddings = profile is not None and profile.role in embeddings.ROLES
         allowed = self.settings.endpoints.keys()
         requires_prices = False
         if request.workspace:
@@ -76,6 +75,8 @@ class Relay:
                 ):
                     raise RelayError("OpenCode proposals require at least one configured check")
             allowed = self.settings.endpoints.keys() & set(workspace.endpoints)
+            if needs_embeddings:
+                allowed = allowed & {workspace.embedding_endpoint}
             requires_prices = workspace.budget.daily_spend_micros is not None
         return [
             Route(name, model, config, model_config)
@@ -89,6 +90,7 @@ class Relay:
             for model, model_config in sorted(config.models.items())
             if (request.model is None or model == request.model)
             and (not needs_vision or model_config.vision)
+            and (needs_embeddings == bool(model_config.embedding_dimensions))
             and (request.mode == "complete" or model_config.tools)
             and (
                 not requires_prices
@@ -115,6 +117,7 @@ class Relay:
                 context_tokens=model_config.context_tokens,
                 tools=model_config.tools,
                 vision=model_config.vision,
+                embedding_dimensions=model_config.embedding_dimensions,
                 credential_ready=config.key_env is None or bool(config.key()),
             )
             for name, config in sorted(self.settings.endpoints.items())
@@ -150,7 +153,7 @@ class Relay:
             configs = {endpoint: configs[endpoint]}
 
         async def probe_one(name: str, config: Endpoint) -> ProbeInfo:
-            async with httpx.AsyncClient(trust_env=False) as client:
+            async with endpoint_client(config) as client:
                 return await Provider(client, config).models(name)
 
         return await asyncio.gather(

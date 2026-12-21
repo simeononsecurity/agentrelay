@@ -42,6 +42,7 @@ class ModelPricing(TokenRates):
 
 
 class ModelConfig(ModelPricing):
+    embedding_dimensions: int | None = Field(default=None, ge=1, le=8192)
     vision: bool = False
     guidance: str | None = Field(default=None, min_length=1, max_length=400)
     context_tokens: int | None = Field(default=None, ge=2048, le=10_000_000)
@@ -71,6 +72,7 @@ class GpuAdmission(StrictModel):
 
 
 class Endpoint(StrictModel):
+    unix_socket: str | None = Field(default=None, min_length=1, max_length=512)
     gpu_admission: GpuAdmission | None = None
     base_url: str = Field(max_length=2048)
     protocol: Literal["openai", "anthropic"] = "openai"
@@ -89,6 +91,18 @@ class Endpoint(StrictModel):
 
     @model_validator(mode="after")
     def check_url(self) -> "Endpoint":
+        if self.unix_socket and (
+            not Path(self.unix_socket).is_absolute()
+            or self.base_url != "http://localhost/v1"
+            or self.key_env
+            or not all(m.embedding_dimensions for m in self.models.values())
+        ):
+            raise ValueError("use an absolute socket and http://localhost/v1 for local embeddings")
+        for model in self.models.values():
+            if model.embedding_dimensions:
+                if self.protocol != "openai" or self.selection == "overflow" or model.vision:
+                    raise ValueError("embeddings require a non-overflow OpenAI-compatible route")
+                model.tools = False
         url = urlsplit(self.base_url)
         if (
             url.scheme not in {"http", "https"}
@@ -202,7 +216,17 @@ class Overflow(StrictModel):
     after_s: int = Field(default=15, ge=0, le=3600)
 
 
-Role = Literal["researcher", "document", "analyst", "reviewer", "architect", "reasoner", "vision"]
+EmbeddingRole = Literal["create_embeddings", "semantic_search", "find_similar_jobs"]
+Role = Literal[
+    "researcher",
+    "document",
+    "analyst",
+    "reviewer",
+    "architect",
+    "reasoner",
+    "vision",
+    EmbeddingRole,
+]
 Source = Literal["wikipedia", "crossref"]
 
 
@@ -219,6 +243,7 @@ class ProviderBackoff(StrictModel):
 
 
 class Workspace(StrictModel):
+    embedding_endpoint: Name | None = None
     provider_backoff: ProviderBackoff | None = None
     profiles: list[Name] = Field(default_factory=list, max_length=32)
     research_sources: list[Source] = Field(default_factory=list, max_length=2)
@@ -252,6 +277,8 @@ class Workspace(StrictModel):
             raise ValueError("sessions require a retention period")
         if self.allow_images and not self.retention_days:
             raise ValueError("image processing requires a retention period")
+        if self.embedding_endpoint and not (self.text_only and self.retention_days):
+            raise ValueError("embeddings require a text-only workspace with retention")
         if self.text_only or self.temporary:
             if self.text_only and self.temporary:
                 raise ValueError("temporary repositories cannot be text-only")
@@ -391,6 +418,15 @@ class Settings(StrictModel):
                     f"workspace {name} has unknown endpoints: {', '.join(sorted(missing))}"
                 )
             policy = workspace.provider_backoff
+            if workspace.embedding_endpoint:
+                if workspace.embedding_endpoint not in workspace.endpoints:
+                    raise ValueError("embedding endpoint must be granted in workspace endpoints")
+                endpoint = self.endpoints[workspace.embedding_endpoint]
+                if (
+                    len(endpoint.models) != 1
+                    or not next(iter(endpoint.models.values())).embedding_dimensions
+                ):
+                    raise ValueError("select a dedicated endpoint with one embedding model")
             if policy:
                 if policy.pause_s > policy.window_s:
                     raise ValueError("provider pause must fit the sample window")
@@ -450,6 +486,8 @@ class Settings(StrictModel):
         if policy["sandbox"] is None:
             del policy["sandbox"]
         for endpoint in policy["endpoints"].values():
+            if endpoint["unix_socket"] is None:
+                del endpoint["unix_socket"]
             if endpoint["gpu_admission"] is None:
                 del endpoint["gpu_admission"]
             if endpoint["selection"] == "auto":
@@ -457,6 +495,8 @@ class Settings(StrictModel):
             if not endpoint["openai_stream_usage"]:
                 del endpoint["openai_stream_usage"]
             for model in endpoint["models"].values():
+                if model["embedding_dimensions"] is None:
+                    del model["embedding_dimensions"]
                 if not model["vision"]:
                     del model["vision"]
                 # Guidance and reference rates do not affect admission or billing limits.
@@ -473,6 +513,7 @@ class Settings(StrictModel):
                 "research_sources",
                 "allow_pdf",
                 "allow_images",
+                "embedding_endpoint",
                 "allow_analysis",
                 "temporary",
             ):

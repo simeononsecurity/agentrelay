@@ -77,6 +77,11 @@ jobs:
         run: |
           "$RUNNER_TEMP/trivy" image --image-src docker --scanners vuln,secret \
             --exit-code 1 --no-progress agentrelay-mcp:smoke
+      - name: Build and scan the offline profiles sandbox
+        run: |
+          docker build --file Dockerfile.profiles --tag agentrelay-profiles:scan .
+          "$RUNNER_TEMP/trivy" image --image-src docker --scanners vuln,secret \
+            --exit-code 1 --no-progress agentrelay-profiles:scan
       - name: Build and scan the OpenCode sandbox
         run: |
           docker build --file Dockerfile.sandbox --tag agentrelay-sandbox:scan .

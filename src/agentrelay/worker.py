@@ -12,13 +12,13 @@ from uuid import uuid4
 import httpx
 from pydantic import ValidationError
 
-from . import grants, profiles
+from . import embeddings, grants, profiles
 from .admission import gpu_admission
 from .combined import combine
 from .controls import BudgetExceeded, BudgetMeter
 from .domain import CheckResult, EvidenceSample, JobRequest, ProtectedCheckResult, RelayError, Usage
 from .evidence import case_key, samples
-from .providers import Provider, ProviderError, ToolCall
+from .providers import Provider, ProviderError, ToolCall, endpoint_client
 from .routing import route_health, select_route
 from .sandbox import SandboxError, run_opencode
 from .service import Relay, Route
@@ -78,13 +78,7 @@ class Worker:
             heartbeat_at = 0.0
             async with AsyncExitStack() as stack:
                 clients = {
-                    name: await stack.enter_async_context(
-                        httpx.AsyncClient(
-                            transport=transport,
-                            trust_env=False,
-                            limits=httpx.Limits(max_connections=config.capacity),
-                        )
-                    )
+                    name: await stack.enter_async_context(endpoint_client(config, transport))
                     for name, config in self.settings.endpoints.items()
                 }
                 try:
@@ -386,7 +380,20 @@ class Worker:
                             route.model_config,
                         )
                     provider = Provider(client, route.config, budget)
-                    if request.runner == "opencode":
+                    if route.model_config.embedding_dimensions:
+                        patch = None
+                        role = profiles.validate(self.settings, request)
+                        result = await embeddings.execute(
+                            self.store,
+                            self.settings,
+                            job_id,
+                            request,
+                            role,
+                            provider,
+                            route.model,
+                            usage,
+                        )
+                    elif request.runner == "opencode":
                         if snapshot is None or self.settings.sandbox is None:
                             raise RelayError("OpenCode requires an approved sandbox and workspace")
                         proposal = await run_opencode(

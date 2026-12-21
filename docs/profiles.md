@@ -10,6 +10,7 @@ A workspace controls data access, model routes, budgets and retention. A profile
 | `researcher` | `public_query` and `source` | Search up to five records from Wikipedia or Crossref and attach source links |
 | `document` | `document_text` or `pdf_base64` | Read supplied text or extract a PDF text layer |
 | `vision` | `image_base64` | Normalize one PNG or JPEG offline, then send the pixels and task to an approved model |
+| [Embedding roles](embeddings.md) | Texts or query, depending on role | Return vectors or rank snippets and recent plain-text jobs |
 | `analyst` | `values` | Calculate statistics on 1 to 5,000 finite numbers, then interpret the results |
 
 ## Configure a workspace

@@ -28,6 +28,7 @@ AgentRelay merges edits to separate lines, runs the same protected check on the 
 | --- | --- |
 | [Agent profiles](docs/profiles.md) | Search public sources, read supplied documents, calculate statistics or critique drafts. |
 | [Vision](docs/profiles.md#vision) | Analyze a supplied PNG or JPEG with an approved multimodal model. |
+| [Embeddings and semantic search](docs/embeddings.md) | Generate vectors, rank snippets or find similar private tasks without a vector database. |
 | [Persistent sessions](docs/profiles.md#continue-a-session) | Continue a completed assignment under the same identity, workspace, profile and model. |
 | [Temporary repositories](docs/profiles.md#temporary-repository-access) | Authorize read-only inspection of a single commit for a limited time. |
 | Multiple inference endpoints | Routes jobs across OpenAI-compatible and Anthropic-compatible APIs. Set capacity per endpoint or shared pool. |
@@ -127,6 +128,7 @@ flowchart LR
 | [Check load and recent failures](docs/profiles.md#health-before-routing) | `list_inference_models` with a workspace. Inspect `gpu_admission` and `workspace_health`. |
 | Find a route | `list_allowed_workspaces`, `list_inference_models`, `check_inference_endpoint` |
 | Choose a role and delegate | `list_agent_profiles`, `submit_profile_job` |
+| Embed text or rank matches | `create_embeddings`, `semantic_search`, `find_similar_jobs` |
 | Inspect a temporary repository | `get_repository_grant`, then `submit_workspace_job` with `grant_id` |
 | Delegate a coding job | `submit_workspace_job`, `wait_for_job`, `get_job_patch` |
 | Follow progress | `get_job_progress` for polling, `watch_job` for live updates |
@@ -140,7 +142,7 @@ Use a stable `request_id` for safe submission retries. For tool-free text jobs, 
 `submit_text_completion` locally or with an approved [text-only workspace](docs/service-operations.md#text-only-delegation).
 Use `record_delegation_skip` for a reason code and `get_delegation_report` for work, test and skip counts.
 
-Add `--canonical-only` after `mcp` or `mcp-http` to advertise 25 tools. The default retains 13 compatibility aliases. [Setup and recovery examples](docs/release-0.4.md)
+Add `--canonical-only` after `mcp` or `mcp-http` to advertise 28 tools. The default retains 13 compatibility aliases. [Setup and recovery examples](docs/release-0.4.md)
 
 ## Data boundaries
 
