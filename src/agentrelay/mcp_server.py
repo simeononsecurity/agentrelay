@@ -38,12 +38,14 @@ from .domain import (
     Status,
     SubmissionLookup,
     Task,
+    TaskClass,
     ToolEvent,
     ToolRequest,
     TopK,
     WorkspaceInfo,
 )
 from .evidence import EvaluationReport, evaluation_report, submit_evaluation
+from .planning import Recommendation, recommend
 from .remote import audit, current_client
 from .routing import catalog_health
 from .scorecards import (
@@ -80,6 +82,8 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         instructions=(
             "Check list_allowed_workspaces and list_inference_models for scope and guidance. "
             "Check workspace_health and gpu_admission first. Avoid busy or failing routes. "
+            "Use recommend_delegation for task-specific estimates. Check get_mcp_health "
+            "and set assignment.mcp.required for mandatory lookups. "
             "Lower priority numbers win. Omit endpoint and model for automatic routing, "
             "or pin both to choose a specific approved route. "
             "Use submit_workspace_job, then get_job_status or wait_for_job. "
@@ -258,6 +262,41 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
             *(resolve_head(item) for item in visible if not item.text_only and not item.temporary)
         )
         return visible
+
+    @register("recommend_delegation", READ_LOCAL)
+    def recommend_delegation(
+        category: TaskClass,
+        workspace: Name | None = None,
+        profile: Name | None = None,
+        tool: Name | None = None,
+        input_tokens: Annotated[int, Field(ge=0, le=10_000_000)] | None = None,
+        output_tokens: Annotated[int, Field(ge=0, le=10_000_000)] | None = None,
+    ) -> list[Recommendation]:
+        """Suggest approved automatic routes. No inference. Supply both token counts for USD
+        microdollar estimates. Null means unknown. Verify project identity before submission.
+        For tools, pass category=tools and an alias. Recommendations reserve no capacity.
+        """
+        client = authorize(
+            "recommend_delegation", workspace=workspace, scoped=workspace is not None
+        )
+        names = client.workspaces if client else relay.settings.workspaces.keys()
+        owners = {w: owner_for(client, w) for w in names if not workspace or workspace == w}
+        return recommend(relay, owners, category, profile, tool, input_tokens, output_tokens)
+
+    @register("get_mcp_health", READ_LOCAL)
+    def get_mcp_health(workspace: Name, days: ReportDays = 1) -> list[tool_access.ToolHealth]:
+        """Read observed downstream lookup outcomes and latency. Zero calls means unknown."""
+        client = authorize("get_mcp_health", workspace=workspace, scoped=True)
+        ws = relay.settings.workspaces.get(workspace)
+        if not ws or not ws.mcp:
+            return []
+        aliases = {alias for group in ws.mcp.profiles.values() for alias in group}
+        with relay.store.connect() as conn:
+            now = relay.store.database_now(conn)
+            rows = tool_access.health_rows(
+                conn, workspace, now - days * 86400, now, owner_for(client, workspace)
+            )
+        return tool_access.summarize_health(aliases, rows)
 
     @register("check_inference_endpoint", READ_PROVIDER)
     async def probe_endpoint(endpoint: Name) -> ProbeInfo:

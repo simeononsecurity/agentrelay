@@ -45,6 +45,8 @@ def route_health(
                            PARTITION BY endpoint,model ORDER BY finished_at DESC,id DESC
                        ) AS n
                 FROM jobs WHERE workspace=? AND owner IS NOT DISTINCT FROM ?
+                    AND json_extract(request, '$.purpose')='work'
+                    AND json_extract(request, '$.evaluation') IS NULL
                     AND (mode='complete')=? AND mode<>'combine' AND finished_at BETWEEN ? AND ?
                     AND (status='succeeded' OR (status='failed' AND failure_kind='provider'))
             )
@@ -179,6 +181,7 @@ def select_route(
     min_samples: int = 3,
     overflow: list[Route] | None = None,
     health: Health | None = None,
+    performance: Mapping | None = None,
 ) -> Selection:
     groups: dict[str, list[Route]] = {}
     for route in routes:
@@ -258,6 +261,21 @@ def select_route(
         )
     )
     chosen, first = available[0]
+    adaptive_reason = None
+    expected = None
+    if performance is not None and not request.endpoint and not request.model and health:
+        ready = [
+            (r, c)
+            for r, c in available
+            if r.endpoint not in health.busy and (r.endpoint, r.model) not in health.paused
+        ]
+        if ready and chosen != ready[0][0]:
+            adaptive_reason = (
+                "gpu_contention" if chosen.endpoint in health.busy else "provider_backoff"
+            )
+            chosen, first = ready[0]
+        if ready:
+            available = ready
     compared: list[EvidenceSample] = []
     top = [pair for pair in available if pair[1].priority == first.priority]
     if evidence is not None and len(top) > 1:
@@ -278,9 +296,36 @@ def select_route(
                 ]
             else:
                 compared = []
+    if performance is not None and evidence is None and not request.endpoint and not request.model:
+        scores = [performance.get((r.endpoint, r.model)) for r, _ in top]
+        if all(s and s.evidence.samples >= min_samples for s in scores):
+            fastest = min(
+                range(len(top)),
+                key=lambda i: (
+                    -scores[i].evidence.pass_rate,
+                    scores[i].runtime if scores[i].runtime is not None else float("inf"),
+                ),
+            )
+            if fastest or len({s.evidence.pass_rate for s in scores}) > 1:
+                adaptive_reason = (
+                    "task_success"
+                    if len({s.evidence.pass_rate for s in scores}) > 1
+                    else "estimated_runtime"
+                )
+                chosen, first = top[fastest]
+                compared = [s.evidence for s in scores]
+        selected = performance.get((chosen.endpoint, chosen.model))
+        if selected and selected.evidence.samples >= min_samples:
+            expected = selected.runtime
     reason: RouteReason
     changed = busy = False
-    if health and request.mode == "complete" and not request.endpoint and not request.model:
+    if (
+        performance is None
+        and health
+        and request.mode == "complete"
+        and not request.endpoint
+        and not request.model
+    ):
         # The short endpoint cooldown can otherwise push the next job to an unproven route.
         paused = (chosen.endpoint, chosen.model) in health.paused or any(
             c.state == "cooldown"
@@ -300,8 +345,8 @@ def select_route(
                     changed = alternative != chosen
                     chosen = alternative
                     break
-    if changed:
-        reason = "gpu_contention" if busy else "provider_backoff"
+    if changed or adaptive_reason:
+        reason = adaptive_reason or ("gpu_contention" if busy else "provider_backoff")
         candidates = [
             c.model_copy(update={"model": chosen.model}) if c.endpoint == chosen.endpoint else c
             for c in candidates
@@ -324,6 +369,7 @@ def select_route(
         chosen,
         RouteDecision(
             pricing=chosen.model_config.pricing(),
+            expected_run_s=expected,
             reason=reason,
             selected_endpoint=chosen.endpoint,
             selected_model=chosen.model,

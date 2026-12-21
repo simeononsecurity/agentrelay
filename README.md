@@ -10,6 +10,8 @@ Delegate coding, research, analysis and review across AI endpoints through MCP. 
 
 | Goal | Start here |
 | --- | --- |
+| See usage, failures and model performance | [Optional read-only dashboard](docs/operators.md#activity-dashboard) |
+| Plan a delegation or refresh a snapshot | [Recommendations and adaptive routing](docs/operators.md#recommendations) · [Local snapshot sync](docs/operators.md#snapshot-sync) |
 | Review code and verify patches | [Sandboxed OpenCode](docs/opencode.md) · [Parallel jobs and protected checks](docs/batches-and-scorecards.md) |
 | Delegate a task without a repository | [Agent profiles](docs/profiles.md) · [Sessions](docs/profiles.md#continue-a-session) · [Temporary checkout access](docs/profiles.md#temporary-repository-access) |
 | Give an agent a read-only lookup | [Configure MCP grants](docs/delegated-tools.md) · [Profile jobs](docs/delegated-tools.md#run-a-job) · [Repository jobs](docs/delegated-tools.md#repository-documentation) |
@@ -120,10 +122,10 @@ flowchart LR
 | Task | Tools |
 | --- | --- |
 | [Check load and recent failures](docs/profiles.md#health-before-routing) | `list_inference_models` with a workspace. Inspect `gpu_admission` and `workspace_health`. |
-| Find a route | `list_allowed_workspaces`, `list_inference_models`, `check_inference_endpoint` |
+| Find a route | `recommend_delegation`, `list_allowed_workspaces`, `list_inference_models`, `check_inference_endpoint` |
 | Choose a role and delegate | `list_agent_profiles`, `submit_profile_job` |
 | [Preview and use profile tools](docs/delegated-tools.md) | `list_available_tools`, `get_tool_permissions`, `request_tool_access`, `submit_tool_enabled_job` |
-| Check delegated calls | `get_job_tool_history`, `get_tool_usage_report` |
+| Check delegated calls | `get_mcp_health`, `get_job_tool_history`, `get_tool_usage_report` |
 | Embed text or rank matches | `create_embeddings`, `semantic_search`, `find_similar_jobs` |
 | Inspect a temporary repository | `get_repository_grant`, then `submit_workspace_job` with `grant_id` |
 | Delegate a coding job | `submit_workspace_job`, `wait_for_job`, `get_job_patch` |
@@ -138,7 +140,7 @@ Use a stable `request_id` for safe submission retries. For tool-free text jobs, 
 `submit_text_completion` locally or with an approved [text-only workspace](docs/service-operations.md#text-only-delegation).
 Use `record_delegation_skip` for a reason code and `get_delegation_report` for work, test and skip counts.
 
-Add `--canonical-only` after `mcp` or `mcp-http` to advertise 34 tools. The default retains 13 compatibility aliases. [Recover a submission](docs/release-0.4.md#recover-a-lost-reply)
+Add `--canonical-only` after `mcp` or `mcp-http` to advertise 36 tools. The default retains 13 compatibility aliases. [Recover a submission](docs/release-0.4.md#recover-a-lost-reply)
 
 Outbound model, embedding, research and MCP requests identify the installed package with `User-Agent: AgentRelay/<version>`. Proxies control headers on subsequent hops.
 

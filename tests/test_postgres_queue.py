@@ -48,6 +48,29 @@ def postgres(tmp_path):
             admin.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
 
 
+def test_postgres_operator_metrics(postgres):
+    from agentrelay import dashboard, tool_access
+    from agentrelay.planning import performance
+
+    a, _ = postgres
+    config = Settings.model_validate(
+        {
+            "endpoints": {"local": {"base_url": "https://example.invalid", "models": {"m": {}}}},
+            "workspaces": {"general": {"text_only": True, "endpoints": ["local"]}},
+        }
+    )
+    req = JobRequest(mode="complete", workspace="general", task="hidden")
+    key = a.submit(req, "fixture", None, 10)
+    assert a.claim(key, "local", "m", worker_id="test")
+    a.finish(key, "succeeded", Usage(input_tokens=42, output_tokens=2), worker_id="test")
+    report = dashboard.snapshot(config, a.postgres)
+    assert report["total"]["tokens"] == 44
+    assert not performance(a, "general", None, "tools")
+    with dashboard.reader(config, a.postgres) as conn:
+        assert conn.execute("SHOW transaction_read_only").fetchone()[0] == "on"
+        assert not tool_access.health_rows(conn, "general", 0, 10)
+
+
 def test_postgres_session_checks_across_workers(postgres):
     from agentrelay.profiles import history
 

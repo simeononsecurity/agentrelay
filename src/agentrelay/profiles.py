@@ -258,6 +258,8 @@ async def prepare(
         return system, messages, suffix
     if a.public_query:
         rows = await profile_tools.search(a.source, a.public_query)
+        if not rows:
+            raise RelayError("research source returned no evidence")
         data = {f"[{i}]": row for i, row in enumerate(rows, 1)}
         suffix = SOURCE_SECTION + "\n".join(
             f"{ref} {row['url']}\n    {safe_excerpt(row['title'])}\n"

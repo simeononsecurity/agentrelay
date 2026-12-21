@@ -1,0 +1,219 @@
+"""Owner-scoped operating history. Job success is not a judgment of answer quality."""
+
+from collections import Counter
+from dataclasses import dataclass
+
+from pydantic import BaseModel
+
+from . import embeddings, profiles
+from .admission import gpu_admission
+from .domain import Assignment, EvidenceSample, JobRequest, TaskClass, ToolRequest
+from .routing import route_health, select_route
+from .service import Relay
+
+
+def task_class(settings, request: JobRequest) -> TaskClass:
+    if request.assignment:
+        if request.assignment.mcp:
+            return "tools"
+        role = settings.profiles[request.assignment.profile].role
+        if role in embeddings.ROLES:
+            return "embeddings"
+        if role == "vision":
+            return "vision"
+        if role == "researcher":
+            return "research"
+    return "reasoning" if request.mode == "complete" else "coding"
+
+
+@dataclass(frozen=True)
+class Performance:
+    evidence: EvidenceSample
+    runtime: float | None
+    queue: float
+
+
+def performance(store, workspace, owner, category):
+    # Only route decisions with a recorded category are comparable, even after expiry.
+    with store.connect() as conn:
+        now = store.database_now(conn)
+        rows = conn.execute(
+            """
+            SELECT endpoint,model,COUNT(*),
+                SUM(CASE WHEN status='succeeded' AND
+                  (? <> 'tools' OR EXISTS (
+                    SELECT 1 FROM remote_audit a WHERE a.target=j.id AND a.client_id='worker'
+                      AND substr(a.action,1,4)='mcp.' AND a.outcome='succeeded'
+                  )) THEN 1 ELSE 0 END),
+                AVG(CASE WHEN status='succeeded' THEN finished_at-started_at END),
+                AVG(started_at-submitted_at)
+            FROM jobs j WHERE workspace=? AND owner IS NOT DISTINCT FROM ?
+              AND finished_at BETWEEN ? AND ? AND started_at IS NOT NULL
+              AND json_extract(request, '$.purpose')='work'
+              AND json_extract(request, '$.evaluation') IS NULL
+              AND json_extract(routing, '$.task_class')=?
+              AND endpoint IS NOT NULL AND model IS NOT NULL
+              AND (status='succeeded' OR (status='failed' AND
+                   failure_kind IN ('verification','provider','timeout','worker')))
+            GROUP BY endpoint,model
+        """,
+            (category, workspace, owner, now - 30 * 86400, now, category),
+        ).fetchall()
+    return {
+        (e, m): Performance(
+            EvidenceSample(endpoint=e, model=m, samples=n, passed=p),
+            round(max(0, float(run)), 2) if run is not None else None,
+            round(max(0, float(wait)), 2),
+        )
+        for e, m, n, p, run, wait in rows
+    }
+
+
+class Recommendation(BaseModel):
+    workspace: str
+    profile: str | None
+    endpoint: str
+    model: str
+    reason: str
+    availability: str
+    samples: int
+    success_rate: float | None
+    estimated_wait_s: float | None
+    estimated_completion_s: float | None
+    estimated_cost_micros: int | None
+    reference_cost_micros: int | None
+
+
+def recommend(relay: Relay, owners, category: TaskClass, profile, tool, inputs, outputs):
+    settings = relay.settings
+    load = relay.store.running_load()
+    active = Counter(e for e, _ in load)
+    pools = Counter(settings.endpoints[e].pool for e, _ in load if e in settings.endpoints)
+    current = Counter(w for _, w in load)
+    choices = []
+    for name, owner in sorted(owners.items()):
+        ws = settings.workspaces[name]
+        if ws.temporary or (category != "tools" and ws.text_only != (category != "coding")):
+            continue
+        if tool and category != "tools":
+            continue
+        roles = {
+            "research": {"researcher"},
+            "reasoning": {"reasoner", "architect"},
+            "vision": {"vision"},
+            "embeddings": embeddings.ROLES,
+        }
+        options = profiles.catalog(settings, name) if ws.profiles else []
+        eligible = [
+            p
+            for p in options
+            if (not profile or p.name == profile)
+            and (
+                any(not tool or t.name == tool for t in p.mcp_tools)
+                if category == "tools"
+                else p.role in roles.get(category, ()) and (category != "research" or p.sources)
+            )
+        ]
+        selected = eligible[0].name if eligible else None
+        if not selected and (profile or category not in ("reasoning", "coding")):
+            continue
+        req = JobRequest(
+            workspace=name,
+            mode="complete" if ws.text_only else "inspect",
+            task="estimate",
+            assignment=Assignment(
+                profile=selected, mcp=ToolRequest() if category == "tools" else None
+            )
+            if selected
+            else None,
+        )
+        routes = [
+            r
+            for r in relay.routes(req)
+            if not r.model_config.context_tokens
+            or (inputs or 0) + (outputs or 0) <= r.model_config.context_tokens
+        ]
+        if not routes:
+            continue
+        health = route_health(relay.store, name, owner, ws.provider_backoff, text_only=ws.text_only)
+        health.busy.update(
+            e for e in ws.endpoints if gpu_admission(settings.endpoints[e].gpu_admission) == "busy"
+        )
+        stats = performance(relay.store, name, owner, category)
+        minimum = ws.adaptive_min_samples or 5
+
+        def plan(counts, shared):
+            return select_route(
+                req,
+                routes,
+                counts,
+                shared,
+                settings.pools,
+                {},
+                0,
+                health=health,
+                performance=stats,
+                min_samples=minimum,
+            )
+
+        choice = plan(active, pools)
+        saturated = not choice.route
+        if saturated:
+            choice = plan({}, {})
+        if not choice.route:
+            continue
+        r = choice.route
+        key = r.endpoint, r.model
+        metric = stats.get(key)
+        samples = metric.evidence.samples if metric else 0
+        proven = samples >= minimum
+        busy = r.endpoint in health.busy or key in health.paused
+        limit = ws.budget.max_concurrent
+        blocked = (
+            saturated or (limit and current[name] >= limit) or len(load) >= settings.max_active
+        )
+        availability = "busy" if busy else "capacity" if blocked else "available"
+        with relay.store.connect() as conn:
+            ahead = conn.execute(
+                "SELECT COUNT(*) FROM jobs WHERE workspace=? "
+                "AND owner IS NOT DISTINCT FROM ? AND status='queued'",
+                (name, owner),
+            ).fetchone()[0]
+        run = metric.runtime if proven else None
+        wait = None
+        if run is not None and not busy:
+            slots = min(
+                limit or settings.max_active,
+                settings.max_active,
+                r.config.capacity,
+                settings.pools[r.config.pool].capacity if r.config.pool else 32,
+            )
+            wait = round(max(metric.queue, run * (ahead // slots + int(bool(blocked)))), 2)
+        pricing = r.model_config.pricing()
+        choices.append(
+            Recommendation(
+                workspace=name,
+                profile=selected,
+                endpoint=r.endpoint,
+                model=r.model,
+                reason=choice.decision.reason,
+                availability=availability,
+                samples=samples,
+                success_rate=metric.evidence.pass_rate if proven else None,
+                estimated_wait_s=wait,
+                estimated_completion_s=round(wait + run, 2) if wait is not None else None,
+                estimated_cost_micros=pricing.estimate(inputs, outputs),
+                reference_cost_micros=pricing.reference.estimate(inputs, outputs)
+                if pricing.reference
+                else None,
+            )
+        )
+    return sorted(
+        choices,
+        key=lambda x: (
+            x.availability != "available",
+            x.estimated_completion_s is None,
+            x.estimated_completion_s or 0,
+            x.workspace,
+        ),
+    )

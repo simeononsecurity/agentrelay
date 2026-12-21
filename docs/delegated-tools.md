@@ -77,6 +77,8 @@ Bindings map downstream argument names to caller input keys. Constants stay fixe
 
 ## Repository documentation
 
+For mandatory evidence, see [required lookups and MCP health](operators.md#required-lookups). A researcher using delegated MCP must retrieve evidence before returning an answer.
+
 For a permanent Git workspace, grant a `reasoner` or `architect` profile and public aliases only. Keep the existing checkout and file rules. Set `retention_days` and `profiles` on the workspace and configure the same MCP tables as above. Submit through `submit_workspace_job` with the built-in runner.
 
 ```json

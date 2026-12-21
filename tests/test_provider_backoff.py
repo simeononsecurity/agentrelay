@@ -22,8 +22,8 @@ def settings(tmp_path):
     return cfg
 
 
-def submit_sample(store, endpoint, err=None, owner="one", workspace="general"):
-    req = JobRequest(mode="complete", task="test", purpose="test", workspace=workspace)
+def submit_sample(store, endpoint, err=None, owner="one", workspace="general", purpose="work"):
+    req = JobRequest(mode="complete", task="test", purpose=purpose, workspace=workspace)
     id_ = store.submit(req, "previous-deployment", None, 10, owner=owner)
     assert store.claim(id_, endpoint, "fixture", worker_id="test")
     store.finish(
@@ -81,6 +81,10 @@ def exercise_health(store, config):
 
     def health():
         return route_health(store, "general", "one", policy)
+
+    for _ in range(3):
+        submit_sample(store, "alpha", "endpoint request timed out", purpose="test")
+    assert not health().stats
 
     for _ in range(3):
         submit_sample(store, "alpha", "endpoint request timed out", owner="other")

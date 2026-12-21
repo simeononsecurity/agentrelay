@@ -7,6 +7,7 @@ from .config import ModelId, ModelPricing, Name, Overflow, SelectionMode, Source
 Mode = Literal["inspect", "propose", "complete", "combine"]
 Runner = Literal["builtin", "opencode"]
 Purpose = Literal["work", "test"]
+TaskClass = Literal["coding", "reasoning", "research", "tools", "vision", "embeddings"]
 FailureKind = Literal[
     "provider", "verification", "timeout", "sandbox", "worker", "policy", "budget", "conflict"
 ]
@@ -24,6 +25,8 @@ RouteReason = Literal[
     "capacity_overflow",
     "provider_backoff",
     "gpu_contention",
+    "task_success",
+    "estimated_runtime",
 ]
 Status = Literal["queued", "running", "succeeded", "failed", "cancelled", "interrupted"]
 JobId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
@@ -39,6 +42,9 @@ class RelayError(RuntimeError):
 
 
 class ToolRequest(StrictModel):
+    required: list[Name] | None = Field(
+        default=None, min_length=1, max_length=8, exclude_if=lambda v: v is None
+    )
     inputs: dict[Name, Annotated[str, Field(min_length=1, max_length=1024)]] = Field(
         default_factory=dict, max_length=16
     )
@@ -200,6 +206,8 @@ class EvidenceSample(BaseModel):
 
 
 class RouteDecision(BaseModel):
+    task_class: TaskClass | None = None
+    expected_run_s: float | None = None
     pricing: ModelPricing | None = None
     reason: RouteReason
     selected_endpoint: Name
@@ -211,6 +219,8 @@ class RouteDecision(BaseModel):
 
 
 class ToolEvent(BaseModel):
+    latency_ms: int | None = None
+    issue: str | None = None
     tool: str
     outcome: str
     occurred_at: float

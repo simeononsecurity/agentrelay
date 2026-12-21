@@ -694,7 +694,7 @@ def test_v1_store_migrates_running_and_idempotent_submissions(tmp_path):
         conn.close()
     store = Store(directory)
     with store.connect() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
     assert store.existing(request) == "1" * 32
     assert store.job("1" * 32).runner == "builtin"
     assert store.job("1" * 32).checks == []

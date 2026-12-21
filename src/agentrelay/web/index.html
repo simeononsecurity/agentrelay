@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Activity · AgentRelay</title>
+  <link rel="stylesheet" href="/app.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+<header><div class="wrap bar">
+  <div class="brand"><svg viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="10" fill="currentColor"/><path d="M8 23 16 11h6L14 23ZM18 25l7-11 4 6-4 5Z" fill="white"/></svg>AgentRelay</div>
+  <span class="readonly"><svg viewBox="0 0 24 24"><path d="M2 12Q12 -3 22 12Q12 27 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>Read only</span>
+  <div class="live"><i></i><span id="updated" role="status">Connecting</span></div>
+  <button id="refresh" aria-label="Refresh dashboard" title="Refresh dashboard"><svg viewBox="0 0 24 24"><path d="M20 5v6h-6M4 19v-6h6M20 11a8 8 0 0 0-15-3M4 13a8 8 0 0 0 15 3"/></svg></button>
+</div></header>
+<main class="wrap">
+  <section class="heading">
+    <h1>Activity overview</h1>
+    <div class="filters">
+      <select aria-label="Workspace" id="workspace"><option value="">All workspaces</option></select>
+      <select aria-label="Job purpose" id="purpose"><option value="all">All jobs</option><option value="work">Work only</option><option value="test">Tests only</option><option value="unknown">Unclassified</option></select>
+      <select aria-label="Time range" id="days"><option value="1">Last 24 hours</option><option selected value="7">Last 7 days</option><option value="30">Last 30 days</option></select>
+    </div>
+  </section>
+  <p id="error" role="alert" hidden></p>
+  <div id="view" hidden>
+    <section class="summary panel" id="summary" aria-label="Key metrics"></section>
+    <div class="charts">
+      <section class="panel activity">
+        <div class="title"><h2>Job activity</h2><span class="key"><b></b>Successful<b></b>Failed</span></div>
+        <div id="chart"></div>
+      </section>
+      <section class="panel usage">
+        <div class="title"><h2>Model usage</h2><span>Jobs</span></div>
+        <div id="bars"></div>
+      </section>
+    </div>
+    <section class="panel details">
+      <nav aria-label="Breakdown"><button aria-pressed="true">Workspaces</button><button>Models</button><button>Errors</button><button>MCP health</button><button>Live queue</button></nav>
+      <div id="table" tabindex="0" role="region" aria-label="Breakdown table"></div>
+    </section>
+    <section class="accounting" id="accounting" aria-label="Work and costs"></section>
+    <details><summary>How metrics work</summary>
+      <p>Jobs count by submission time in rolling UTC intervals. Success rate uses successful and failed jobs only. Cancelled and interrupted jobs remain in totals. Activity shows outcomes for each interval. Running and queued counts use the selected filters. Model usage counts assigned jobs.</p>
+      <p>Delegation rate divides work jobs by work jobs plus reported skips. Tests include evaluations. MCP health uses observed calls during the window. An idle tool has no health signal. Times are averages. Cost and savings estimates use recorded rates and token counts. Savings compare reference cost with estimated spend for matched jobs only.</p>
+    </details>
+  </div>
+  <noscript>Enable JavaScript to display local metrics.</noscript>
+</main>
+</body></html>

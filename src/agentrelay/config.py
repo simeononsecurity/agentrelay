@@ -301,6 +301,7 @@ class ProviderBackoff(StrictModel):
 
 
 class Workspace(StrictModel):
+    adaptive_min_samples: int | None = Field(default=None, ge=3, le=100)
     mcp: MCPPolicy | None = None
     embedding_endpoint: Name | None = None
     provider_backoff: ProviderBackoff | None = None
@@ -643,6 +644,7 @@ class Settings(StrictModel):
                 "profiles",
                 "session_turns",
                 "provider_backoff",
+                "adaptive_min_samples",
                 "research_sources",
                 "allow_pdf",
                 "allow_images",

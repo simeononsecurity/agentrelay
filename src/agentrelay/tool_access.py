@@ -42,6 +42,55 @@ class ToolUsage(BaseModel):
     count: int
 
 
+class ToolHealth(BaseModel):
+    tool: str
+    calls: int
+    succeeded: int
+    average_ms: float | None
+    latest_at: float | None
+    latest_issue: str | None
+    issues: dict[str, int]
+
+
+def health_rows(conn, workspace, start, end, owner=None, *, operator=False, purpose="all"):
+    scope = "" if operator else " AND j.owner IS NOT DISTINCT FROM ?"
+    return conn.execute(
+        """
+        SELECT a.action,a.outcome,a.issue,COUNT(*),COUNT(a.latency_ms),
+               SUM(a.latency_ms),MAX(a.occurred_at)
+        FROM remote_audit a JOIN jobs j ON j.id=a.target
+        WHERE j.workspace=? AND a.client_id='worker' AND substr(a.action,1,4)='mcp.'
+          AND (?='all' OR CASE WHEN json_extract(j.request, '$.evaluation') IS NOT NULL
+            OR json_extract(j.request, '$.purpose')='test' THEN 'test'
+            WHEN json_extract(j.request, '$.purpose')='work' THEN 'work' ELSE 'unknown' END=?)
+          AND a.outcome IN ('succeeded','failed') AND a.occurred_at BETWEEN ? AND ?
+    """
+        + scope
+        + " GROUP BY a.action,a.outcome,a.issue",
+        (workspace, purpose, purpose, start, end, *(() if operator else (owner,))),
+    ).fetchall()
+
+
+def summarize_health(aliases, rows):
+    result = []
+    for alias in sorted(set(aliases)):
+        group = [r for r in rows if r[0] == "mcp." + alias]
+        latest = max(group, key=lambda r: r[6], default=None)
+        measured = sum(r[4] for r in group)
+        result.append(
+            ToolHealth(
+                tool=alias,
+                calls=sum(r[3] for r in group),
+                succeeded=sum(r[3] for r in group if r[1] == "succeeded"),
+                average_ms=round(sum(r[5] or 0 for r in group) / measured, 1) if measured else None,
+                latest_at=latest[6] if latest else None,
+                latest_issue=(latest[2] or "unknown") if latest and latest[1] == "failed" else None,
+                issues={r[2] or "unknown": r[3] for r in group if r[1] == "failed"},
+            )
+        )
+    return result
+
+
 def catalog(settings: Settings, workspace: str, profile: str) -> list[ToolInfo]:
     ws = settings.workspaces.get(workspace)
     if not ws or not ws.mcp:
@@ -108,6 +157,15 @@ def resolve(settings: Settings, workspace: str, profile: str, req: ToolRequest) 
     names = req.tools if req.tools is not None else list(eligible)
     if not names or len(set(names)) != len(names) or set(names) - eligible.keys():
         raise RelayError("tool unavailable or missing approved inputs for this profile")
+    if req.required and (
+        req.dynamic
+        or len(set(req.required)) != len(req.required)
+        or not set(req.required).issubset(names)
+        or len(req.required) > settings.workspaces[workspace].mcp.max_calls
+    ):
+        raise RelayError(
+            "required lookups must be static, unique and within the approved call limit"
+        )
     if keys - {field for name in names for field in available[name].inputs}:
         raise RelayError("remove unused tool inputs")
     for alias in names:
@@ -150,9 +208,53 @@ class LimitedStream(httpx.AsyncByteStream):
         await self.stream.aclose()
 
 
+class LookupFailure(RelayError):
+    """Only a bounded category ever reaches the audit trail."""
+
+
+class MissingEvidence(RelayError):
+    """A model returned an answer without the required research evidence."""
+
+
+def empty_evidence(text: str) -> bool:
+    if not text.strip():
+        return True
+    try:
+        value = json.loads(text)
+    except (ValueError, RecursionError):
+        return False
+    if value in (None, {}, [], ""):
+        return True
+    return isinstance(value, dict) and any(
+        value.get(k) == [] for k in ("results", "items", "pages", "documents", "matches")
+    )
+
+
+def issue_for(error: BaseException) -> str:
+    if isinstance(error, BaseExceptionGroup):
+        issues = [issue_for(e) for e in error.exceptions]
+        return next((s for s in issues if s != "unavailable"), "unavailable")
+    if isinstance(error, LookupFailure):
+        return str(error)
+    if isinstance(error, (TimeoutError, httpx.TimeoutException)):
+        return "timeout"
+    if isinstance(error, httpx.HTTPStatusError):
+        return {401: "authentication", 403: "authentication", 402: "quota", 429: "rate_limit"}.get(
+            error.response.status_code, "unavailable"
+        )
+    return "unavailable"
+
+
 class LimitedTransport(httpx.AsyncHTTPTransport):
     async def handle_async_request(self, request):
         response = await super().handle_async_request(request)
+        if response.status_code in (401, 402, 403, 429):
+            await response.aclose()
+            raise LookupFailure(
+                {401: "authentication", 403: "authentication", 402: "quota", 429: "rate_limit"}[
+                    response.status_code
+                ]
+            )
         if (
             response.is_redirect
             or response.headers.get("content-encoding", "identity") != "identity"
@@ -212,8 +314,19 @@ async def remote_call(server: MCPServer, tool: MCPTool, inputs: dict[str, str], 
             raise RelayError("MCP input contract changed")
         result = await session.call_tool(tool.name, args)
         if result.isError:
-            raise RelayError("upstream MCP tool failed")
+            message = " ".join(getattr(b, "text", "") for b in result.content).lower()
+            if "quota" in message or "credits exhausted" in message:
+                raise LookupFailure("quota")
+            if "rate limit" in message:
+                raise LookupFailure("rate_limit")
+            if "unauthorized" in message or "unauthenticated" in message:
+                raise LookupFailure("authentication")
+            raise LookupFailure("upstream")
         text = "\n".join(b.text for b in result.content if b.type == "text").strip()
+        if text.lower().startswith(
+            ("monthly quota reached", "quota exceeded", "insufficient credits")
+        ):
+            raise LookupFailure("quota")
         if tool.counts_only:
             text = counts(text)
         elif not text and result.structuredContent is not None:
@@ -226,11 +339,14 @@ async def remote_call(server: MCPServer, tool: MCPTool, inputs: dict[str, str], 
 def history(store: Store, job_id: str) -> list[ToolEvent]:
     with store.connect() as conn:
         rows = conn.execute(
-            "SELECT action,outcome,occurred_at FROM remote_audit WHERE target=? "
-            "AND action LIKE 'mcp.%' AND client_id='worker' ORDER BY id LIMIT 100",
+            "SELECT action,outcome,occurred_at,latency_ms,issue FROM remote_audit WHERE target=? "
+            "AND substr(action,1,4)='mcp.' AND client_id='worker' ORDER BY id LIMIT 100",
             (job_id,),
         ).fetchall()
-    return [ToolEvent(tool=r[0][4:], outcome=r[1], occurred_at=r[2]) for r in rows]
+    return [
+        ToolEvent(tool=r[0][4:], outcome=r[1], occurred_at=r[2], latency_ms=r[3], issue=r[4])
+        for r in rows
+    ]
 
 
 def report(store: Store, workspace: str, owner: str | None, days: int) -> list[ToolUsage]:
@@ -238,7 +354,7 @@ def report(store: Store, workspace: str, owner: str | None, days: int) -> list[T
         rows = conn.execute(
             "SELECT a.action,a.outcome,COUNT(*) FROM remote_audit a JOIN jobs j ON j.id=a.target "
             "WHERE j.workspace=? AND j.owner IS NOT DISTINCT FROM ? AND a.client_id='worker' "
-            "AND a.action LIKE 'mcp.%' AND a.occurred_at>=? "
+            "AND substr(a.action,1,4)='mcp.' AND a.occurred_at>=? "
             "GROUP BY a.action,a.outcome ORDER BY a.action,a.outcome",
             (workspace, owner, store.database_now(conn) - days * 86400),
         ).fetchall()
@@ -261,6 +377,7 @@ class JobTools:
         self.remaining = self.policy.max_calls
         self.seconds = self.policy.max_seconds
         self.lookup_succeeded = False
+        self.research = settings.profiles[request.assignment.profile].role == "researcher"
 
     def specs(self) -> list[dict]:
         if self.remaining <= 0 or self.seconds <= 0:
@@ -291,11 +408,12 @@ class JobTools:
             )
         return specs
 
-    def event(self, alias: str, outcome: str):
+    def event(self, alias: str, outcome: str, latency_ms=None, issue=None):
         with self.store.connect() as conn:
             conn.execute(
-                "INSERT INTO remote_audit(occurred_at,client_id,action,workspace,target,outcome) "
-                "VALUES (?,?,?,?,?,?)",
+                "INSERT INTO remote_audit(occurred_at,client_id,action,workspace,target,"
+                "outcome,latency_ms,issue) "
+                "VALUES (?,?,?,?,?,?,?,?)",
                 (
                     self.store.database_now(conn),
                     "worker",
@@ -303,6 +421,8 @@ class JobTools:
                     self.workspace,
                     self.job_id,
                     outcome,
+                    latency_ms,
+                    issue,
                 ),
             )
 
@@ -324,17 +444,22 @@ class JobTools:
         server = self.settings.mcp_servers[tool.server]
         started = time.monotonic()
         outcome = "failed"
+        issue = None
         try:
             if self.job_id in self.store.cancellation_ids():
                 raise asyncio.CancelledError
             async with asyncio.timeout(min(server.timeout_s, self.seconds)):
                 text = await remote_call(server, tool, self.req.inputs, self.policy.result_chars)
+            if (self.research or name in (self.req.required or ())) and empty_evidence(text):
+                raise LookupFailure("empty")
             outcome = "succeeded"
             self.lookup_succeeded = True
             return json.dumps({"untrusted_evidence": text}, ensure_ascii=False), False
-        except Exception:
+        except Exception as error:
+            issue = issue_for(error)
             # Never include upstream errors, URLs, credentials or response bodies.
             return "Tool failed or timed out. Report missing evidence.", True
         finally:
-            self.seconds -= time.monotonic() - started
-            self.event(name, outcome)
+            elapsed = time.monotonic() - started
+            self.seconds -= elapsed
+            self.event(name, outcome, round(elapsed * 1000), issue)

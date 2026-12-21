@@ -1,0 +1,190 @@
+"use strict";
+
+const $ = id => document.getElementById(id);
+const fmt = n => (n ?? 0).toLocaleString("en-US");
+const pct = (n, d) => d ? +(100*n/d).toFixed(1) + "%" : "N/A";
+const money = n => new Intl.NumberFormat("en-US", {
+  style:"currency", currency:"USD", maximumFractionDigits:4
+}).format(n/1e6);
+const rate = m => pct(m.succeeded || 0, (m.succeeded || 0) + (m.failed || 0));
+const byJobs = (a,b) => (b.jobs || 0) - (a.jobs || 0);
+const tabs = document.querySelectorAll("nav button");
+let data, active = 0, loading;
+
+function el(tag, text, cls) {
+  const node = document.createElement(tag);
+  if (text != null) node.textContent = text;
+  if (cls) node.className = cls;
+  return node;
+}
+function svg(tag, attrs, parent) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg",tag);
+  for (const [k,v] of Object.entries(attrs)) node.setAttribute(k,v);
+  parent.append(node);
+  return node;
+}
+
+function overview(m) {
+  const metrics = [
+    ["Total jobs", fmt(m.jobs),fmt(m.work)+" work · "+fmt(m.test)+" tests", "M3 7l9-4 9 4-9 4z M3 12l9 4 9-4 M3 17l9 4 9-4"],
+    ["Success rate",rate(m),fmt(m.succeeded)+" successful","M21 12a9 9 0 1 1-9-9 9 9 0 0 1 9 9 M8 12l3 3 5-6"],
+    ["Failed jobs",fmt(m.failed),fmt((m.cancelled||0)+(m.interrupted||0))+" cancelled or interrupted","M12 3 2 21h20Z M12 10v4m0 3v.1"],
+    ["Running",fmt(m.running),fmt(m.queued)+" queued","M2 12h5l3-9 4 18 3-9h5"]
+  ];
+  $("summary").replaceChildren(...metrics.map(([label,value,detail,d])=>{
+    const box=el("div",null,"stat"), title=el("div",null,"stat-label");
+    svg("path",{d},svg("svg",{viewBox:"0 0 24 24","aria-hidden":"true"},title));
+    title.append(label);
+    box.append(title,el("strong",value),el("small",detail));
+    return box;
+  }));
+  const breakdown = [
+    ["Delegation rate",pct(m.work||0,(m.work||0)+(m.skips||0))],
+    ["Reported skips",fmt(m.skips)],["Unclassified jobs",fmt(m.unknown)],
+    ["Tokens reported",m.tokens || m.known ? fmt(m.tokens) : "N/A"],
+    ["Est. cost · "+fmt(m.priced)+" jobs",m.priced ? money(m.cost) : "N/A"],
+    ["Est. savings · "+fmt(m.compared)+" jobs",m.compared ? money(m.savings) : "N/A"]
+  ];
+  $("accounting").replaceChildren(...breakdown.map(([label,value])=>{
+    const cell=el("div");
+    cell.append(el("small",label),el("strong",value));
+    return cell;
+  }));
+}
+
+function draw() {
+  if (!data) return;
+  const box=$("chart"), w=box.clientWidth, h=box.clientHeight;
+  const series=data.series, last=series.length-1, left=42, right=w-13, bottom=h-29;
+  box.replaceChildren();
+  if (!data.total.jobs) {
+    box.append(el("p","No submissions in this view. Try a wider time range.","empty"));
+    return;
+  }
+  const plot=svg("svg",{viewBox:"0 0 "+w+" "+h,role:"img","aria-label":"Successful and failed jobs over time, UTC"},box);
+  const grad=svg("linearGradient",{id:"fade",x1:0,x2:0,y1:0,y2:1},svg("defs",{},plot));
+  for (const [offset,opacity] of [[0,.22],[1,.015]]) {
+    svg("stop",{offset,"stop-color":"#5153df","stop-opacity":opacity},grad);
+  }
+  const max=Math.max(1,...series.flatMap(m=>[m.succeeded||0,m.failed||0]));
+  const step=Math.ceil(max/4), x=i=>left+(right-left)*i/last, y=n=>bottom-(n||0)*(bottom-14)/(4*step);
+  for (let i=0;i<=4;i++) {
+    const pos=y(i*step);
+    svg("line",{x1:left,x2:right,y1:pos,y2:pos,stroke:"#e3e7f1","stroke-dasharray":i?"4 4":"none"},plot);
+    svg("text",{x:left-9,y:pos+4,"text-anchor":"end"},plot).textContent=fmt(i*step);
+  }
+  const stamps=series.map((m,i)=>new Date((data.at-(last-i)*data.step)*1000));
+  const labels=Math.min(last, w<470?3:6);
+  for (let n=0;n<=labels;n++) {
+    const i=Math.round(last*n/labels), t=stamps[i];
+    svg("text",{x:x(i),y:h-4,"text-anchor":n===labels?"end":n?"middle":"start"},plot).textContent=
+      data.step===3600 ? t.toISOString().slice(11,16) : t.toLocaleDateString("en-US",{month:"short",day:"numeric",timeZone:"UTC"});
+  }
+  for (const [field,color] of [["succeeded","#5153df"],["failed","#df5362"]]) {
+    const points=series.map((m,i)=>x(i)+","+y(m[field])).join(" ");
+    if (field==="succeeded") svg("polygon",{points:left+","+bottom+" "+points+" "+right+","+bottom,fill:"url(#fade)"},plot);
+    svg("polyline",{points,stroke:color,fill:"none","stroke-width":field==="failed"?2:3,"stroke-linejoin":"round"},plot);
+    series.forEach((m,i)=>{
+      const point=svg("circle",{cx:x(i),cy:y(m[field]),r:last<10?4.6:3,stroke:"white","stroke-width":1.6,fill:color},plot);
+      svg("title",{},point).textContent="Until "+stamps[i].toUTCString()+" · "+fmt(m[field])+" "+field;
+    });
+  }
+}
+
+function bars() {
+  const models=data.models.slice().sort(byJobs).slice(0,5);
+  $("bars").replaceChildren(...models.map(m=>{
+    const bar=el("div"), line=el("div",null,"row"), meter=el("progress");
+    line.append(el("span",m.name),el("strong",fmt(m.jobs)));
+    meter.max=models[0].jobs;
+    meter.value=m.jobs;
+    meter.setAttribute("aria-label",m.name+" jobs relative to busiest model");
+    bar.title=m.endpoint+" / "+m.name;
+    bar.append(line,meter);
+    return bar;
+  }));
+  if (!models.length) $("bars").append(el("p","No assigned models.","empty"));
+}
+
+function table() {
+  if (!data) return;
+  const rows=[], view=$("table");
+  let headers;
+  if (active<2) {
+    headers=[active?"Model":"Workspace","Jobs","Successful","Failed","Success rate","Running","Queued","Avg. run","Tokens"];
+    for (const m of (active?data.models:data.spaces).slice().sort(byJobs)) {
+      const title=el("span",m.name);
+      if (active) title.append(el("small",m.endpoint));
+      const badge=rate(m)==="N/A"?"N/A":el("span",rate(m),"rate"+(m.failed?" low":""));
+      rows.push([title,fmt(m.jobs),fmt(m.succeeded),el("span",fmt(m.failed),m.failed?"failed":""),badge,
+        fmt(m.running),fmt(m.queued),m.timed?(m.seconds/m.timed).toFixed(1)+"s":"N/A",m.tokens||m.known?fmt(m.tokens):"N/A"]);
+    }
+  } else if (active===2) {
+    headers=["Failure category","Failed jobs","Share of failures"];
+    for (const [kind,count] of Object.entries(data.errors).sort((a,b)=>b[1]-a[1])) {
+      rows.push([kind,fmt(count),pct(count,data.total.failed)]);
+    }
+  } else if (active===3) {
+    headers=["Tool","Workspace","Calls","Successful","Avg. latency","Latest result","Issues"];
+    for (const m of data.tools) {
+      rows.push([m.tool,m.workspace,fmt(m.calls),fmt(m.succeeded),
+        m.average_ms==null?"N/A":fmt(m.average_ms)+" ms",
+        !m.calls?"No calls":m.latest_issue||"Success",
+        Object.entries(m.issues).map(([k,n])=>k.replaceAll("_"," ")+" × "+n).join(", ")||"None"]);
+    }
+  }
+  if (active===4) {
+    headers=["Workspace","Status","Endpoint","Model","Jobs"];
+    for (const m of data.live) rows.push([m.workspace,m.status,m.endpoint||"Pending",m.model||"Pending",fmt(m.count)]);
+  }
+  const grid=el("table"), head=grid.createTHead().insertRow(), body=grid.createTBody();
+  for (const name of headers) head.append(el("th",name));
+  for (const items of rows) {
+    const row=body.insertRow();
+    for (const item of items) row.insertCell().append(item);
+  }
+  view.replaceChildren(rows.length?grid:el("p",[
+    "No configured workspaces.","No assigned models.","No failed jobs in this view.","No delegated tools configured.","No active jobs."
+  ][active],"empty"));
+}
+
+async function refresh() {
+  loading?.abort();
+  const controller=loading=new AbortController();
+  const q=new URLSearchParams(["workspace","days","purpose"].map(id=>[id,$(id).value]));
+  try {
+    const response=await fetch("/metrics?"+q,{signal:controller.signal});
+    if (!response.ok) throw Error();
+    const next=await response.json();
+    if (controller!==loading) return;
+    data=next;
+    const select=$("workspace");
+    if (select.length===1) for (const w of data.workspaces) select.add(new Option(w,w));
+    $("error").hidden=true;
+    $("view").hidden=false;
+    $("updated").parentElement.classList.remove("offline");
+    $("updated").textContent="Updated "+new Date(data.at*1000).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"});
+    overview(data.total);
+    draw();
+    bars();
+    table();
+  } catch {
+    if (controller!==loading) return;
+    $("view").hidden=true;
+    $("updated").textContent="Disconnected";
+    $("updated").parentElement.classList.add("offline");
+    $("error").hidden=false;
+    $("error").textContent="Metrics unavailable. Check the dashboard database connection and retry.";
+  }
+}
+tabs.forEach((tab,i)=>tab.onclick=()=>{
+  active=i;
+  tabs.forEach(t=>t.setAttribute("aria-pressed",String(t===tab)));
+  table();
+});
+document.querySelectorAll("select").forEach(s=>s.onchange=refresh);
+$("refresh").onclick=refresh;
+window.addEventListener("resize",draw);
+document.addEventListener("visibilitychange",()=>{if (!document.hidden) refresh();});
+setInterval(()=>{if (!document.hidden) refresh();},30000);
+refresh();

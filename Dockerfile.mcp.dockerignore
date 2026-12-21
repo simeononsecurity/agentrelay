@@ -6,3 +6,4 @@
 !src/
 !src/agentrelay/
 !src/agentrelay/**/*.py
+!src/agentrelay/web/*

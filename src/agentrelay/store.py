@@ -81,7 +81,13 @@ LEASE_SCHEMA = (
     "ALTER TABLE jobs ADD COLUMN lease_expires DOUBLE PRECISION",
     "CREATE INDEX IF NOT EXISTS job_lease ON jobs(lease_expires) WHERE status = 'running'",
 )
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
+TELEMETRY_SCHEMA = (
+    "ALTER TABLE remote_audit ADD COLUMN latency_ms INTEGER",
+    "ALTER TABLE remote_audit ADD COLUMN issue TEXT",
+    "CREATE INDEX IF NOT EXISTS audit_target ON remote_audit(target,client_id)",
+    "CREATE INDEX IF NOT EXISTS job_outcome ON jobs(workspace,owner,finished_at)",
+)
 LEASE_SECONDS = 30
 
 RELEASE_SCHEMA = (
@@ -147,7 +153,7 @@ class Store:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
             if version == SCHEMA_VERSION:
                 return
-            if version not in {0, 1, 2, 3, 4}:
+            if version not in {0, 1, 2, 3, 4, 5}:
                 raise RelayError("job database schema is newer than this version of AgentRelay")
             from .batches import BATCH_SCHEMA
             from .controls import BUDGET_SCHEMA
@@ -158,6 +164,12 @@ class Store:
                 for statement in SCHEMA.split(";"):
                     if statement.strip():
                         conn.execute(statement)
+            elif version == 5:
+                for statement in TELEMETRY_SCHEMA:
+                    conn.execute(statement)
+                conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                conn.commit()
+                return
             elif version < 3:
                 if version == 1:
                     conn.execute("ALTER TABLE jobs ADD COLUMN checks TEXT NOT NULL DEFAULT '[]'")
@@ -181,7 +193,7 @@ class Store:
                 conn.execute("ALTER TABLE batches ADD COLUMN request_digest TEXT")
             for statement in (*RELEASE_SCHEMA, *BUDGET_SCHEMA, *AUDIT_SCHEMA, HEARTBEAT_SCHEMA):
                 conn.execute(statement)
-            for statement in (*OWNER_SCHEMA, *LEASE_SCHEMA):
+            for statement in (*OWNER_SCHEMA, *LEASE_SCHEMA, *TELEMETRY_SCHEMA):
                 conn.execute(statement)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.commit()
@@ -201,6 +213,15 @@ class Store:
                 "SELECT version FROM agentrelay_schema_version WHERE singleton = 1"
             ).fetchone()
             if previous is not None:
+                if previous[0] == 5:
+                    for statement in TELEMETRY_SCHEMA:
+                        conn.execute(statement)
+                    conn.execute(
+                        "UPDATE agentrelay_schema_version SET version=? WHERE singleton=1",
+                        (SCHEMA_VERSION,),
+                    )
+                    conn.commit()
+                    return
                 if previous[0] != SCHEMA_VERSION:
                     raise RelayError("unsupported AgentRelay PostgreSQL schema version")
                 return
@@ -214,6 +235,7 @@ class Store:
                 HEARTBEAT_SCHEMA,
                 *OWNER_SCHEMA,
                 *LEASE_SCHEMA,
+                *TELEMETRY_SCHEMA,
             )
             for statement in statements:
                 if statement.strip():

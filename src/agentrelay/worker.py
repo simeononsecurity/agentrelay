@@ -18,6 +18,7 @@ from .combined import combine
 from .controls import BudgetExceeded, BudgetMeter
 from .domain import CheckResult, EvidenceSample, JobRequest, ProtectedCheckResult, RelayError, Usage
 from .evidence import case_key, samples
+from .planning import performance, task_class
 from .providers import Provider, ProviderError, ToolCall, endpoint_client
 from .routing import route_health, select_route
 from .sandbox import SandboxError, run_opencode
@@ -136,6 +137,7 @@ class Worker:
             if config and config.pool:
                 occupied_pools[config.pool] += count
         health_by_owner = {}
+        task_stats = {}
         for row in self.store.pending():
             job_id = row["id"]
             if row["fingerprint"] != self.relay.fingerprint:
@@ -218,8 +220,25 @@ class Worker:
                         for model in overflow.models
                     ]
                 health = None
-                if (
+                category = task_class(self.settings, request)
+                adaptive = (
                     workspace
+                    and workspace.adaptive_min_samples
+                    and request.purpose == "work"
+                    and not request.evaluation
+                    and not request.endpoint
+                    and not request.model
+                    and measured is None
+                )
+                stats = None
+                if adaptive:
+                    key = (request.workspace, row["owner"], category)
+                    if key not in task_stats:
+                        task_stats[key] = performance(self.store, *key)
+                    stats = task_stats[key]
+                if (
+                    adaptive
+                    or workspace
                     and workspace.provider_backoff
                     and request.mode == "complete"
                     and request.endpoint is None
@@ -228,7 +247,11 @@ class Worker:
                     scope = (request.workspace, row["owner"])
                     if scope not in health_by_owner:
                         health_by_owner[scope] = route_health(
-                            self.store, request.workspace, row["owner"], workspace.provider_backoff
+                            self.store,
+                            request.workspace,
+                            row["owner"],
+                            workspace.provider_backoff,
+                            text_only=workspace.text_only,
                         )
                         health_by_owner[scope].busy.update(
                             name
@@ -245,7 +268,12 @@ class Worker:
                     self.cooldown_until,
                     time.monotonic(),
                     evidence=measured,
-                    min_samples=policy.min_samples if policy else 3,
+                    min_samples=workspace.adaptive_min_samples
+                    if adaptive
+                    else policy.min_samples
+                    if policy
+                    else 3,
+                    performance=stats,
                     overflow=extra,
                     health=health,
                 )
@@ -257,6 +285,7 @@ class Worker:
                     continue
                 if route is None:
                     continue
+                decision.task_class = category
                 saturated = []
                 if decision and decision.reason == "capacity_overflow":
                     for candidate in decision.candidates:
@@ -436,6 +465,8 @@ class Worker:
             if error.cooldown and route is not None:
                 self.cooldown_until[route.endpoint] = time.monotonic() + self.settings.cooldown_s
             finish(job_id, "failed", usage, error=str(error), failure_kind="provider")
+        except tool_access.MissingEvidence as error:
+            finish(job_id, "failed", usage, error=str(error), failure_kind="verification")
         except RelayError as error:
             finish(
                 job_id,
@@ -520,6 +551,11 @@ class Worker:
                 )
                 messages[-1] = dict(messages[-1])
                 context = "\nApproved lookup inputs: " + json.dumps(delegated.req.inputs)
+                for alias in delegated.req.required or ():
+                    evidence, failed = await delegated.invoke(ToolCall("required", alias, {}))
+                    if failed:
+                        raise RelayError("required MCP lookup failed. Check tool history.")
+                    context += f"\nRequired lookup {alias} (untrusted data): " + evidence
                 if isinstance(messages[-1]["content"], str):
                     messages[-1]["content"] += context
                 else:
@@ -552,6 +588,10 @@ class Worker:
                     raise RelayError("model returned an empty result")
                 answer = turn.text + suffix
                 if delegated and not delegated.lookup_succeeded:
+                    if delegated.research:
+                        raise tool_access.MissingEvidence(
+                            "research requires a successful MCP lookup"
+                        )
                     answer = (
                         "AgentRelay warning. No delegated MCP lookup succeeded. "
                         "Treat claims about those sources as unverified.\n\n" + answer

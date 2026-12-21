@@ -44,6 +44,13 @@ def parse_args() -> argparse.Namespace:
     revoke.add_argument("workspace")
     commands.add_parser("expire-payloads", help="run configured retention now")
     commands.add_parser("worker", help="dispatch queued jobs")
+    dashboard = commands.add_parser("dashboard", help="serve the read-only local dashboard")
+    dashboard.add_argument("--port", type=int, default=8766)
+    sync = commands.add_parser("sync-snapshot", help="refresh a dedicated read-only Git snapshot")
+    sync.add_argument("workspace")
+    sync.add_argument("--source", type=Path, required=True)
+    sync.add_argument("--branch", required=True)
+    sync.add_argument("--interval", type=int, default=0, help="poll every N seconds, 0 runs once")
     probe = commands.add_parser("check", help="probe configured model catalogs")
     probe.add_argument("--endpoint")
     monitor = commands.add_parser("monitor", help="follow recent jobs in the terminal")
@@ -232,11 +239,21 @@ def main() -> None:
     store = None
     try:
         settings = load_settings(args.config)
+        if args.command == "sync-snapshot":
+            from .sync import follow
+
+            asyncio.run(follow(settings, args))
+            raise SystemExit(0)
         dsn = None
         if settings.postgres_dsn_env is not None:
             dsn = os.getenv(settings.postgres_dsn_env)
             if not dsn:
                 raise RelayError("PostgreSQL connection environment variable is missing")
+        if args.command == "dashboard":
+            from .dashboard import serve
+
+            serve(settings, dsn, args.port)
+            raise SystemExit(0)
         store = Store(Path(settings.state_dir), postgres_dsn=dsn)
         relay = Relay(settings, store)
         status = dispatch(relay, args)
