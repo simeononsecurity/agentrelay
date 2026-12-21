@@ -1,6 +1,7 @@
 """Worker-only input adapters. No caller-supplied URLs, paths or executable code."""
 
 import asyncio
+import base64
 import html
 import json
 import re
@@ -87,6 +88,27 @@ async def search(source: Source, query: str) -> list[dict[str, str]]:
         raise RelayError("public search failed or returned no usable records") from None
 
 
+def validate_image(encoded: str, *, processed: bool = False) -> None:
+    """Check envelope only. Decode pixels exclusively inside the pinned container."""
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+        if base64.b64encode(raw).decode("ascii") == encoded:
+            if processed:
+                if (
+                    len(raw) <= 60_000
+                    and raw.startswith(b"\xff\xd8\xff")
+                    and raw.endswith(b"\xff\xd9")
+                ):
+                    return
+            elif len(raw) <= 2_000_000 and raw.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")):
+                return
+    except ValueError:
+        pass
+    if processed:
+        raise SandboxError("invalid processed image")
+    raise RelayError("supply one raw base64 PNG or JPEG up to 2 MB")
+
+
 async def process_input(sandbox: Sandbox, directory: Path, frame: dict) -> str | dict:
     docker = await Docker.open(sandbox)
     if docker.image_id != sandbox.image:
@@ -107,8 +129,11 @@ async def process_input(sandbox: Sandbox, directory: Path, frame: dict) -> str |
                 process.stdin.close()
             output = await anext(receive(process), None)
             if output is None or await process.wait() != 0:
-                raise SandboxError("profile processing failed; check limits and PDF text layer")
+                raise SandboxError("profile processing failed, check input format and limits")
             data = output.get("data")
+            if "image_base64" in frame and isinstance(data, str):
+                validate_image(data, processed=True)
+                return data
             if ("values" in frame and isinstance(data, dict)) or (
                 "pdf_base64" in frame and isinstance(data, str) and 0 < len(data) <= 48000
             ):

@@ -105,8 +105,10 @@ daily_tokens = 50000
 
 def test_authenticated_isolation_and_purpose(tmp_path, monkeypatch):
     data = setup(tmp_path)
-    data["profiles"] = {"reviewer": {"role": "reviewer"}}
-    data["workspaces"]["general"]["profiles"] = ["reviewer"]
+    data["profiles"] = {"reviewer": {"role": "reviewer"}, "photo": {"role": "vision"}}
+    data["profile_sandbox"] = data["sandbox"]
+    data["endpoints"]["alpha"]["models"]["fixture"]["vision"] = True
+    data["workspaces"]["general"].update(profiles=["reviewer", "photo"], allow_images=True)
     data["workspaces"]["another"] = dict(data["workspaces"]["general"])
     tokens = {}
     clients = {}
@@ -221,7 +223,21 @@ def test_authenticated_isolation_and_purpose(tmp_path, monkeypatch):
                 by_profile = await call(a, "get_delegation_report", workspace="general")
                 assert by_profile["tests_by_profile"] == {"reviewer": 1}
                 assert by_profile["work_by_profile"] == {}
+                assert profiles["result"][1]["accepts_images"]
+                encoded = (
+                    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
+                    "+A8AAQUBAScY42YAAAAASUVORK5CYII="
+                )
+                photo_args = {
+                    **profile_args,
+                    "request_id": "test-image",
+                    "assignment": {"profile": "photo", "image_base64": encoded},
+                }
+                photo = await call(a, "submit_profile_job", **photo_args)
+                assert photo["profile"] == "photo" and encoded not in str(photo)
+                assert encoded not in str(await call(a, "get_job_status", job_id=photo["id"]))
             async with connect("bob") as b:
+                await denied(b, "get_job_status", job_id=photo["id"])
                 await denied(b, "get_job_status", job_id=review["id"])
                 for tool in (
                     "get_job_status",
@@ -246,6 +262,7 @@ def test_authenticated_isolation_and_purpose(tmp_path, monkeypatch):
                     if name != "multi":
                         await denied(s, "record_delegation_skip", **skip)
                         await denied(s, "submit_profile_job", **profile_args)
+                        await denied(s, "submit_profile_job", **photo_args)
                     else:
                         assert (
                             await call(s, "submit_text_completion", workspace="another", task="x")
@@ -254,6 +271,7 @@ def test_authenticated_isolation_and_purpose(tmp_path, monkeypatch):
 
     asyncio.run(verify())
     audit = audit_history(relay.store, 200).model_dump_json()
+    assert "iVBORw0KGgo" not in audit
     assert "opaque-key" not in audit and "SANITIZED_SAMPLE" not in audit and "freeform" not in audit
 
 

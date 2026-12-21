@@ -42,6 +42,7 @@ class ModelPricing(TokenRates):
 
 
 class ModelConfig(ModelPricing):
+    vision: bool = False
     guidance: str | None = Field(default=None, min_length=1, max_length=400)
     context_tokens: int | None = Field(default=None, ge=2048, le=10_000_000)
     tools: bool = True
@@ -201,7 +202,7 @@ class Overflow(StrictModel):
     after_s: int = Field(default=15, ge=0, le=3600)
 
 
-Role = Literal["researcher", "document", "analyst", "reviewer", "architect", "reasoner"]
+Role = Literal["researcher", "document", "analyst", "reviewer", "architect", "reasoner", "vision"]
 Source = Literal["wikipedia", "crossref"]
 
 
@@ -222,6 +223,7 @@ class Workspace(StrictModel):
     profiles: list[Name] = Field(default_factory=list, max_length=32)
     research_sources: list[Source] = Field(default_factory=list, max_length=2)
     allow_pdf: bool = False
+    allow_images: bool = False
     allow_analysis: bool = False
     session_turns: int = Field(default=0, ge=0, le=12)
     temporary: bool = False
@@ -248,6 +250,8 @@ class Workspace(StrictModel):
             raise ValueError("duplicate workspace profile")
         if self.session_turns and not self.retention_days:
             raise ValueError("sessions require a retention period")
+        if self.allow_images and not self.retention_days:
+            raise ValueError("image processing requires a retention period")
         if self.text_only or self.temporary:
             if self.text_only and self.temporary:
                 raise ValueError("temporary repositories cannot be text-only")
@@ -270,6 +274,7 @@ class Workspace(StrictModel):
             self.profiles
             or self.research_sources
             or self.allow_pdf
+            or self.allow_images
             or self.allow_analysis
             or self.session_turns
             or self.provider_backoff
@@ -361,7 +366,7 @@ class Settings(StrictModel):
                 raise ValueError("unknown agent profile")
             if workspace.temporary and self.postgres_dsn_env:
                 raise ValueError("temporary repositories require local SQLite workers")
-            if (workspace.allow_pdf or workspace.allow_analysis) and (
+            if (workspace.allow_pdf or workspace.allow_analysis or workspace.allow_images) and (
                 not self.profile_sandbox or not is_image_id(self.profile_sandbox.image)
             ):
                 raise ValueError("profile processing requires a pinned sandbox image ID")
@@ -452,6 +457,8 @@ class Settings(StrictModel):
             if not endpoint["openai_stream_usage"]:
                 del endpoint["openai_stream_usage"]
             for model in endpoint["models"].values():
+                if not model["vision"]:
+                    del model["vision"]
                 # Guidance and reference rates do not affect admission or billing limits.
                 del model["guidance"]
                 del model["reference"]
@@ -465,6 +472,7 @@ class Settings(StrictModel):
                 "provider_backoff",
                 "research_sources",
                 "allow_pdf",
+                "allow_images",
                 "allow_analysis",
                 "temporary",
             ):

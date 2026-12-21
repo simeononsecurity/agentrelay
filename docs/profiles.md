@@ -9,6 +9,7 @@ A workspace controls data access, model routes, budgets and retention. A profile
 | `reviewer` | `review_text` | Critique a supplied draft independently, up to 32,000 characters |
 | `researcher` | `public_query` and `source` | Search up to five records from Wikipedia or Crossref and attach source links |
 | `document` | `document_text` or `pdf_base64` | Read supplied text or extract a PDF text layer |
+| `vision` | `image_base64` | Normalize one PNG or JPEG offline, then send the pixels and task to an approved model |
 | `analyst` | `values` | Calculate statistics on 1 to 5,000 finite numbers, then interpret the results |
 
 ## Configure a workspace
@@ -51,7 +52,7 @@ max_concurrent = 1
 daily_tokens = 250000
 ```
 
-Grant only intended [authenticated clients](service-operations.md#text-only-delegation) access to `general` and `can_submit`. Gateway users sharing credentials share the same identity. Grant different workspaces to separate trust groups. Omit `research_sources` to disable public search. Omit both `allow_` flags and `profile_sandbox` for text processing alone. All features start disabled. Plain `submit_text_completion` retains its tool-free behavior.
+Grant only intended [authenticated clients](service-operations.md#text-only-delegation) access to `general` and `can_submit`. Gateway users sharing credentials share the same identity. Grant different workspaces to separate trust groups. Omit `research_sources` to disable public search. Omit all `allow_` flags and `profile_sandbox` for text processing alone. All features start disabled. Plain `submit_text_completion` retains its tool-free behavior.
 
 Build on the worker host and copy the full second command's output into `profile_sandbox.image`.
 
@@ -95,6 +96,43 @@ Replace the `assignment` object and task to switch roles.
 - **Document.** Supply up to 48,000 text characters or up to 2,800,000 base64 characters. PDFs need an extractable text layer of at most 48,000 characters. No OCR. Gateway body and model context limits still apply.
 - **Analysis.** Python computes count, sum, mean, median, range endpoints and population standard deviation. For two or more values, results include inclusive quartiles, linear slope per sample index and an outlier count using fences 1.5 interquartile ranges beyond the outer quartiles. The model receives the statistics. The worker appends exact results. No arbitrary Python input.
 - **Privacy.** Requests, including supplied attachments, reside in the queue until retention expires. Exclude secrets. Retention covers stored job payloads, excluding provider logs and backups. Read source links as untrusted evidence.
+
+## Vision
+
+Rebuild and pin the profile sandbox above. Merge the following settings into existing tables on the listener and worker. Select a verified multimodal model with OpenAI Chat Completions or Anthropic Messages support. A model name alone grants no image access.
+
+```toml
+[endpoints.local.models."local-coder"]
+vision = true
+
+[profiles.vision]
+role = "vision"
+
+[workspaces.general]
+text_only = true
+endpoints = ["local"]
+profiles = ["reasoner", "vision"]  # Keep other intended profiles.
+allow_images = true
+retention_days = 1
+```
+
+In this configuration, `text_only` means no repository access. Check `accepts_images` in `list_agent_profiles` and `vision` in `list_inference_models`. Automatic routing, fallback and explicit pins exclude models without the vision flag. Use a separate workspace for clients with different image permissions.
+
+Call `submit_profile_job` with a raw base64 string replacing the placeholder.
+
+```json
+{
+  "workspace": "general",
+  "task": "Read the chart labels. Flag any unclear values.",
+  "assignment": {"profile": "vision", "image_base64": "<base64 of one PNG or JPEG>"},
+  "request_id": "sample-chart-001"
+}
+```
+
+- One still image per turn, up to 2,000,000 bytes before base64, 12 million pixels and 8,192 pixels per side. No paths, URLs or data URI prefixes.
+- The original upload, including metadata, follows queue retention. Remove sensitive content before submission. The offline worker applies orientation, flattens transparency onto white and strips metadata. The provider receives a JPEG up to 1,536 pixels per side and 60,000 bytes. Crop small text before submission to preserve detail.
+- Gateway, provider and budget limits still apply. The reservation includes the base64 request bytes. A full-size normalized image adds up to 80,000 bytes. Check provider-specific image charges separately.
+- Follow-ups receive prior questions and answers. Supply a fresh image when the model needs to inspect pixels again.
 
 ## Continue a session
 

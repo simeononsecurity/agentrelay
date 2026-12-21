@@ -44,6 +44,10 @@ class Relay:
             self._retention_due = now + 60
 
     def routes(self, request: JobRequest) -> list[Route]:
+        profile = (
+            self.settings.profiles.get(request.assignment.profile) if request.assignment else None
+        )
+        needs_vision = profile is not None and profile.role == "vision"
         allowed = self.settings.endpoints.keys()
         requires_prices = False
         if request.workspace:
@@ -84,6 +88,7 @@ class Relay:
             )
             for model, model_config in sorted(config.models.items())
             if (request.model is None or model == request.model)
+            and (not needs_vision or model_config.vision)
             and (request.mode == "complete" or model_config.tools)
             and (
                 not requires_prices
@@ -109,6 +114,7 @@ class Relay:
                 pool_capacity=self.settings.pools[config.pool].capacity if config.pool else None,
                 context_tokens=model_config.context_tokens,
                 tools=model_config.tools,
+                vision=model_config.vision,
                 credential_ready=config.key_env is None or bool(config.key()),
             )
             for name, config in sorted(self.settings.endpoints.items())

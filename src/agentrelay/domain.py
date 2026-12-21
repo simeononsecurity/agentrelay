@@ -40,6 +40,14 @@ class Assignment(StrictModel):
     parent_job_id: JobId | None = None
     document_text: str | None = Field(default=None, min_length=1, max_length=48000)
     pdf_base64: str | None = Field(default=None, min_length=8, max_length=2800000)
+    image_base64: str | None = Field(
+        default=None,
+        min_length=8,
+        max_length=2_666_668,
+        exclude_if=lambda v: v is None,
+        repr=False,
+        description="Raw base64 of one PNG or JPEG up to 2 MB. No URL or path.",
+    )
     review_text: str | None = Field(default=None, min_length=1, max_length=32000)
     public_query: str | None = Field(default=None, min_length=1, max_length=256)
     source: Source | None = None
@@ -267,6 +275,7 @@ class ModelHealth(BaseModel):
 
 
 class RouteInfo(BaseModel):
+    vision: bool = False
     gpu_admission: Admission = "unknown"
     active: int = 0
     pool_active: int | None = None

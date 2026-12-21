@@ -27,6 +27,7 @@ AgentRelay merges edits to separate lines, runs the same protected check on the 
 | Capability | What AgentRelay does |
 | --- | --- |
 | [Agent profiles](docs/profiles.md) | Search public sources, read supplied documents, calculate statistics or critique drafts. |
+| [Vision](docs/profiles.md#vision) | Analyze a supplied PNG or JPEG with an approved multimodal model. |
 | [Persistent sessions](docs/profiles.md#continue-a-session) | Continue a completed assignment under the same identity, workspace, profile and model. |
 | [Temporary repositories](docs/profiles.md#temporary-repository-access) | Authorize read-only inspection of a single commit for a limited time. |
 | Multiple inference endpoints | Routes jobs across OpenAI-compatible and Anthropic-compatible APIs. Set capacity per endpoint or shared pool. |

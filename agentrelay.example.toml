@@ -14,6 +14,8 @@ priority = 10
 
 [endpoints.local.models."local-coder"]
 context_tokens = 65536
+# Enable only after verifying image inference. See docs/profiles.md#vision.
+# vision = true
 # Optional USD microdollars per million tokens. Omit unknown rates.
 # input_micros_per_million = 0
 # output_micros_per_million = 0
@@ -42,7 +44,7 @@ context_tokens = 32768
 # For repository-independent work, see docs/service-operations.md.
 # Grant only the intended remote client access to "general".
 #
-# See docs/profiles.md for all roles, offline PDF and numeric processing,
+# See docs/profiles.md for all roles, offline image, PDF and numeric processing,
 # public search and temporary repository grants.
 # [profiles.critic]
 # role = "reviewer"

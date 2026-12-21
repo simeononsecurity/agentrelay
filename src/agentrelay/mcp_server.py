@@ -189,7 +189,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
 
         Compare pricing in USD microdollars per million tokens. Null means unknown.
         Reference prices are for comparison only. Explicit routes require an endpoint pin.
-        Overflow routes are scheduler-only.
+        Overflow routes are scheduler-only. Only vision=true accepts image profile jobs.
         Check workspace scope, overflow rules and context first.
         Increase offset to page through results.
         """
@@ -351,7 +351,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
 
     @register("list_agent_profiles", READ_LOCAL)
     def list_agent_profiles(workspace: Name) -> list[profiles.ProfileInfo]:
-        """List permitted roles, public sources, PDF capability and history limits."""
+        """List permitted roles, public sources, PDF and image capabilities and history limits."""
         authorize("list_agent_profiles", workspace=workspace, scoped=True)
         return profiles.catalog(relay.settings, workspace)
 
@@ -369,6 +369,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
 
         Researcher sends public_query to the approved source. Document accepts document_text
         or pdf_base64. Analyst processes numeric values. Reviewer critiques review_text.
+        Vision takes image_base64 (one PNG or JPEG up to 2 MB) on a vision-enabled model.
         Architect and reasoner use task alone. To continue, set assignment.parent_job_id,
         reuse the profile and purpose. Automatic routes inherit the parent endpoint and model.
         For opt-in routes pin both again. Attachments are not replayed.

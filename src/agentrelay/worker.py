@@ -494,7 +494,7 @@ class Worker:
         suffix = ""
         if request.assignment:
             system, messages, suffix = await profiles.prepare(
-                self.store, self.settings, job_id, request
+                self.store, self.settings, job_id, request, route.config.protocol
             )
         for _ in range(self.settings.max_turns if snapshot else 1):
             if request.grant_id:

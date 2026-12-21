@@ -2,15 +2,17 @@ import asyncio
 import base64
 import json
 import os
+import struct
 import subprocess
 import time
+import zlib
 
 import httpx
 import pytest
 from test_integration import call, completion, response, run_git
 from test_text_delegation import setup
 
-from agentrelay import grants, profile_tools
+from agentrelay import grants, profile_tools, profiles
 from agentrelay.config import Settings
 from agentrelay.domain import JobRequest, RelayError
 from agentrelay.mcp_server import create_server
@@ -363,6 +365,180 @@ def pdf_fixture():
     doc += b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
     doc += b"trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % xref
     return base64.b64encode(doc).decode("ascii")
+
+
+def png_fixture(width=32, height=32, animated=False):
+    def chunk(name, value):
+        return (
+            struct.pack(">I", len(value))
+            + name
+            + value
+            + struct.pack(">I", zlib.crc32(name + value))
+        )
+
+    raw = b"\x89PNG\r\n\x1a\n"
+    raw += chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+    raw += chunk(b"tEXt", b"Comment\x00PRIVATE_METADATA")
+    if animated:
+        raw += chunk(b"acTL", struct.pack(">II", 2, 0))
+    raw += chunk(b"IDAT", zlib.compress((b"\0" + b"\xff\0\0" * width) * height))
+    return base64.b64encode(raw + chunk(b"IEND", b"")).decode()
+
+
+def vision_configuration(tmp_path):
+    data = configuration(tmp_path)
+    data["profiles"]["photo"] = {"role": "vision"}
+    general = data["workspaces"]["general"]
+    general["profiles"].append("photo")
+    general.update(allow_images=True, endpoints=["alpha", "beta"])
+    data["endpoints"]["alpha"]["models"]["fixture"] = {"vision": True, "tools": False}
+    data["endpoints"]["beta"]["priority"] = 1
+    return data
+
+
+def test_vision_permissions_and_pins(tmp_path):
+    data = vision_configuration(tmp_path)
+    request = job("photo", image_base64=png_fixture())
+    general = data["workspaces"]["general"]
+    general.update(allow_analysis=False, allow_pdf=False, session_turns=0)
+    with pytest.raises(ValueError, match="pinned"):
+        Settings.model_validate({**data, "profile_sandbox": None})
+    del general["retention_days"]
+    with pytest.raises(ValueError, match="retention"):
+        Settings.model_validate(data)
+    general["retention_days"] = 1
+    for grant, model in [(False, True), (True, False), (True, True)]:
+        general["allow_images"] = grant
+        data["endpoints"]["alpha"]["models"]["fixture"]["vision"] = model
+        relay = Relay(Settings.model_validate(data), Store(tmp_path / "state"))
+        enabled = [p.name for p in profiles.catalog(relay.settings, "general") if p.accepts_images]
+        assert enabled == (["photo"] if grant and model else [])
+        if not enabled:
+            with pytest.raises(RelayError):
+                asyncio.run(relay.submit(request))
+    assert [r.endpoint for r in relay.model_catalog() if r.vision] == ["alpha"]
+    for bad in [
+        job("photo"),
+        job("reasoner", image_base64=png_fixture()),
+        job("photo", image_base64=png_fixture(), review_text="extra"),
+        request.model_copy(update={"endpoint": "beta"}),
+    ]:
+        with pytest.raises(RelayError):
+            asyncio.run(relay.submit(bad))
+    assert not relay.store.pending()
+
+
+def test_vision_rejects_bad_envelopes(tmp_path):
+    relay = Relay(
+        Settings.model_validate(vision_configuration(tmp_path)), Store(tmp_path / "state")
+    )
+    for value in [
+        "https://example.invalid/a.png",
+        "/local/path.png",
+        "data:image/png;base64," + png_fixture(),
+        "________",
+        "R0lGODlh",
+        base64.b64encode(b"\xff\xd8\xff" + bytes(1_999_998)).decode(),
+    ]:
+        with pytest.raises(RelayError, match="raw base64") as error:
+            asyncio.run(relay.submit(job("photo", image_base64=value)))
+        assert value not in str(error.value)
+    with pytest.raises(ValueError):
+        job("photo", image_base64="A" * 2_666_669)
+    assert not relay.store.pending()
+
+
+@pytest.mark.parametrize("protocol", ["openai", "anthropic"])
+def test_vision_dispatch_and_session_isolation(tmp_path, monkeypatch, protocol):
+    data = vision_configuration(tmp_path)
+    data["endpoints"]["alpha"]["protocol"] = protocol
+    relay = Relay(Settings.model_validate(data), Store(tmp_path / "state"))
+    original = png_fixture()
+    jpeg = "/9j/AP/Z"
+
+    async def process(sandbox, directory, frame):
+        assert frame == {"image_base64": original}
+        return jpeg
+
+    monkeypatch.setattr(profile_tools, "process_input", process)
+
+    def inspect(req):
+        body = json.loads(req.content)
+        assert "tools" not in body and original not in str(body)
+        image, task = body["messages"][-1]["content"]
+        assert task == {"type": "text", "text": "Assess the evidence."}
+        if protocol == "anthropic":
+            assert image == {
+                "type": "image",
+                "source": {"type": "base64", "media_type": "image/jpeg", "data": jpeg},
+            }
+            return response(
+                {
+                    "content": [{"type": "text", "text": "red"}],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 9, "output_tokens": 2},
+                }
+            )
+        assert image == {
+            "type": "image_url",
+            "image_url": {"url": "data:image/jpeg;base64," + jpeg},
+        }
+        return completion("red")
+
+    async def verify():
+        request = job("photo", image_base64=original)
+        request.endpoint = request.model = None
+        request.request_id = "same-image"
+        first = await relay.submit(request, owner="one")
+        assert (await relay.submit(request, owner="one")).id == first.id
+        result = await execute(relay, first, inspect)
+        assert result.result == "red" and result.endpoint == "alpha"
+        assert original not in result.model_dump_json()
+        follow = job("photo", parent_job_id=first.id)
+        with pytest.raises(RelayError):
+            await relay.submit(follow, owner="two")
+        assert profiles.history(relay.store, relay.settings, follow, "one") == [
+            {"role": "user", "content": request.task},
+            {"role": "assistant", "content": "red"},
+        ]
+        assert expire_payloads(relay.store, relay.settings, time.time() + 90000) == 1
+        with relay.store.connect() as conn:
+            assert original not in conn.execute("SELECT request FROM jobs").fetchone()[0]
+
+    asyncio.run(verify())
+
+
+@pytest.mark.skipif(os.getenv("AGENTRELAY_DOCKER_SMOKE") != "1", reason="requires profiles image")
+def test_real_vision_sandbox(tmp_path):
+    data = vision_configuration(tmp_path)
+    data["profile_sandbox"]["image"] = subprocess.check_output(
+        ["docker", "image", "inspect", "--format", "{{.Id}}", "agentrelay-profiles:local"],
+        text=True,
+    ).strip()
+    relay = Relay(Settings.model_validate(data), Store(tmp_path / "state"))
+    seen = []
+
+    def inspect(req):
+        url = json.loads(req.content)["messages"][-1]["content"][0]["image_url"]["url"]
+        jpeg = url.removeprefix("data:image/jpeg;base64,")
+        raw = base64.b64decode(jpeg, validate=True)
+        assert raw.startswith(b"\xff\xd8\xff") and b"PRIVATE_METADATA" not in raw
+        assert len(raw) <= 60_000
+        seen.append(jpeg)
+        return completion("red")
+
+    async def verify():
+        for index in range(2):
+            encoded = png_fixture() if index == 0 else seen[0]
+            submission = await relay.submit(job("photo", image_base64=encoded))
+            result = await execute(relay, submission, inspect)
+            assert result.result == "red", result.error
+        for invalid in [png_fixture(4000, 3001), png_fixture(animated=True), "iVBORw0KGgo="]:
+            submission = await relay.submit(job("photo", image_base64=invalid))
+            result = await execute(relay, submission, lambda req: pytest.fail("unsafe image"))
+            assert result.failure_kind == "sandbox" and invalid not in result.error
+
+    asyncio.run(verify())
 
 
 @pytest.mark.skipif(os.getenv("AGENTRELAY_DOCKER_SMOKE") != "1", reason="requires profiles image")
