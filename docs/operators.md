@@ -14,6 +14,8 @@ Open [the dashboard](http://127.0.0.1:8766/). Use `--port 9000` to choose anothe
 
 The dashboard binds only to IPv4 loopback. Anyone with local access sees aggregate metrics across **all owners** in the configured workspaces. This is an operator view without login. Keep the port private. Use an authenticated SSH tunnel with the same local and remote port for a trusted remote host. For PostgreSQL use the postgres extra and preferably a separate read-only database role. SQLite opens in read-only mode. PostgreSQL uses a read-only transaction.
 
+Choose System (monitor), Light (sun) or Dark (moon) beside Refresh. System follows your device by default. Your browser saves manual choices locally when storage is available. Select System to clear the saved choice.
+
 Filter all panels by workspace, rolling window and job purpose. The view refreshes every 30 seconds while visible. Use the refresh button for an immediate update.
 
 | Panel | Interpretation |

@@ -1,5 +1,21 @@
 "use strict";
 
+// Apply the saved palette before the browser paints the dashboard.
+const themeKey = "agentrelay.theme";
+const systemDark = matchMedia("(prefers-color-scheme: dark)");
+let theme = "system";
+try {
+  const saved = localStorage.getItem(themeKey);
+  if (saved === "light" || saved === "dark") theme = saved;
+} catch { /* Storage is optional in private browsers. */ }
+
+function applyTheme() {
+  document.documentElement.dataset.theme =
+    theme === "system" ? (systemDark.matches ? "dark" : "light") : theme;
+}
+applyTheme();
+systemDark.addEventListener("change", applyTheme);
+
 const $ = id => document.getElementById(id);
 const fmt = n => (n ?? 0).toLocaleString("en-US");
 const pct = (n, d) => d ? +(100*n/d).toFixed(1) + "%" : "N/A";
@@ -8,7 +24,6 @@ const money = n => new Intl.NumberFormat("en-US", {
 }).format(n/1e6);
 const rate = m => pct(m.succeeded || 0, (m.succeeded || 0) + (m.failed || 0));
 const byJobs = (a,b) => (b.jobs || 0) - (a.jobs || 0);
-const tabs = document.querySelectorAll("nav button");
 let data, active = 0, loading;
 
 function el(tag, text, cls) {
@@ -64,13 +79,13 @@ function draw() {
   const plot=svg("svg",{viewBox:"0 0 "+w+" "+h,role:"img","aria-label":"Successful and failed jobs over time, UTC"},box);
   const grad=svg("linearGradient",{id:"fade",x1:0,x2:0,y1:0,y2:1},svg("defs",{},plot));
   for (const [offset,opacity] of [[0,.22],[1,.015]]) {
-    svg("stop",{offset,"stop-color":"#5153df","stop-opacity":opacity},grad);
+    svg("stop",{offset,"stop-color":"var(--blue)","stop-opacity":opacity},grad);
   }
   const max=Math.max(1,...series.flatMap(m=>[m.succeeded||0,m.failed||0]));
   const step=Math.ceil(max/4), x=i=>left+(right-left)*i/last, y=n=>bottom-(n||0)*(bottom-14)/(4*step);
   for (let i=0;i<=4;i++) {
     const pos=y(i*step);
-    svg("line",{x1:left,x2:right,y1:pos,y2:pos,stroke:"#e3e7f1","stroke-dasharray":i?"4 4":"none"},plot);
+    svg("line",{x1:left,x2:right,y1:pos,y2:pos,stroke:"var(--line)","stroke-dasharray":i?"4 4":"none"},plot);
     svg("text",{x:left-9,y:pos+4,"text-anchor":"end"},plot).textContent=fmt(i*step);
   }
   const stamps=series.map((m,i)=>new Date((data.at-(last-i)*data.step)*1000));
@@ -80,12 +95,12 @@ function draw() {
     svg("text",{x:x(i),y:h-4,"text-anchor":n===labels?"end":n?"middle":"start"},plot).textContent=
       data.step===3600 ? t.toISOString().slice(11,16) : t.toLocaleDateString("en-US",{month:"short",day:"numeric",timeZone:"UTC"});
   }
-  for (const [field,color] of [["succeeded","#5153df"],["failed","#df5362"]]) {
+  for (const [field,color] of [["succeeded","var(--blue)"],["failed","var(--red)"]]) {
     const points=series.map((m,i)=>x(i)+","+y(m[field])).join(" ");
     if (field==="succeeded") svg("polygon",{points:left+","+bottom+" "+points+" "+right+","+bottom,fill:"url(#fade)"},plot);
     svg("polyline",{points,stroke:color,fill:"none","stroke-width":field==="failed"?2:3,"stroke-linejoin":"round"},plot);
     series.forEach((m,i)=>{
-      const point=svg("circle",{cx:x(i),cy:y(m[field]),r:last<10?4.6:3,stroke:"white","stroke-width":1.6,fill:color},plot);
+      const point=svg("circle",{cx:x(i),cy:y(m[field]),r:last<10?4.6:3,stroke:"var(--surface)","stroke-width":1.6,fill:color},plot);
       svg("title",{},point).textContent="Until "+stamps[i].toUTCString()+" · "+fmt(m[field])+" "+field;
     });
   }
@@ -177,14 +192,28 @@ async function refresh() {
     $("error").textContent="Metrics unavailable. Check the dashboard database connection and retry.";
   }
 }
-tabs.forEach((tab,i)=>tab.onclick=()=>{
-  active=i;
-  tabs.forEach(t=>t.setAttribute("aria-pressed",String(t===tab)));
-  table();
+document.addEventListener("DOMContentLoaded", () => {
+  for (const radio of document.querySelectorAll('input[name="theme"]')) {
+    radio.checked = radio.value === theme;
+    radio.onchange = () => {
+      theme = radio.value;
+      applyTheme();
+      try {
+        if (theme === "system") localStorage.removeItem(themeKey);
+        else localStorage.setItem(themeKey, theme);
+      } catch { /* Keep the selection for this page. */ }
+    };
+  }
+  const tabs = document.querySelectorAll("nav button");
+  tabs.forEach((tab,i)=>tab.onclick=()=>{
+    active=i;
+    tabs.forEach(t=>t.setAttribute("aria-pressed",String(t===tab)));
+    table();
+  });
+  document.querySelectorAll("select").forEach(s=>s.onchange=refresh);
+  $("refresh").onclick=refresh;
+  window.addEventListener("resize",draw);
+  document.addEventListener("visibilitychange",()=>{if (!document.hidden) refresh();});
+  setInterval(()=>{if (!document.hidden) refresh();},30000);
+  refresh();
 });
-document.querySelectorAll("select").forEach(s=>s.onchange=refresh);
-$("refresh").onclick=refresh;
-window.addEventListener("resize",draw);
-document.addEventListener("visibilitychange",()=>{if (!document.hidden) refresh();});
-setInterval(()=>{if (!document.hidden) refresh();},30000);
-refresh();

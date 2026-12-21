@@ -5,13 +5,27 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Activity · AgentRelay</title>
   <link rel="stylesheet" href="/app.css">
-  <script defer src="/app.js"></script>
+  <script src="/app.js"></script>
 </head>
 <body>
 <header><div class="wrap bar">
   <div class="brand"><svg viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="10" fill="currentColor"/><path d="M8 23 16 11h6L14 23ZM18 25l7-11 4 6-4 5Z" fill="white"/></svg>AgentRelay</div>
   <span class="readonly"><svg viewBox="0 0 24 24"><path d="M2 12Q12 -3 22 12Q12 27 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>Read only</span>
   <div class="live"><i></i><span id="updated" role="status">Connecting</span></div>
+  <div class="theme" role="radiogroup" aria-label="Theme">
+    <label title="Use system theme">
+      <input type="radio" name="theme" value="system" aria-label="System" checked>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M12 17v4M8 21h8"/></svg>
+    </label>
+    <label title="Light mode">
+      <input type="radio" name="theme" value="light" aria-label="Light">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>
+    </label>
+    <label title="Dark mode">
+      <input type="radio" name="theme" value="dark" aria-label="Dark">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></svg>
+    </label>
+  </div>
   <button id="refresh" aria-label="Refresh dashboard" title="Refresh dashboard"><svg viewBox="0 0 24 24"><path d="M20 5v6h-6M4 19v-6h6M20 11a8 8 0 0 0-15-3M4 13a8 8 0 0 0 15 3"/></svg></button>
 </div></header>
 <main class="wrap">
