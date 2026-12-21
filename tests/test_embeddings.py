@@ -133,6 +133,9 @@ def test_remote_mcp_vectors_and_ranking(relay, monkeypatch):
     inputs = ["fixture-alpha", "fixture-beta"]
 
     def provider(req):
+        from agentrelay import USER_AGENT
+
+        assert req.headers["user-agent"] == USER_AGENT
         assert str(req.url) == "https://embed.invalid/v1/embeddings"
         body = json.loads(req.content)
         assert set(body) == {"model", "input", "encoding_format"}

@@ -7,7 +7,7 @@ A workspace controls data access, model routes, budgets and retention. A profile
 | `reasoner` | None | Analyze a question and identify uncertainty |
 | `architect` | None | Compare design options and propose verification |
 | `reviewer` | `review_text` | Critique a supplied draft independently, up to 32,000 characters |
-| `researcher` | `public_query` and `source` | Search up to five records from Wikipedia or Crossref and attach source links |
+| `researcher` | `public_query` and `source`, or an approved [MCP request](delegated-tools.md) | Search public records or consult approved tools |
 | `document` | `document_text` or `pdf_base64` | Read supplied text or extract a PDF text layer |
 | `vision` | `image_base64` | Normalize one PNG or JPEG offline, then send the pixels and task to an approved model |
 | [Embedding roles](embeddings.md) | Texts or query, depending on role | Return vectors or rank snippets and recent plain-text jobs |

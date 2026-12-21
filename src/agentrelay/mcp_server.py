@@ -7,7 +7,7 @@ from mcp.server.fastmcp import Context, FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from . import grants, profiles
+from . import __version__, grants, profiles, tool_access
 from .batches import BatchId, BatchItem, BatchReport, BatchRequest, BatchService
 from .config import ModelId, Name
 from .controls import BudgetStatus, budget_status
@@ -38,6 +38,8 @@ from .domain import (
     Status,
     SubmissionLookup,
     Task,
+    ToolEvent,
+    ToolRequest,
     TopK,
     WorkspaceInfo,
 )
@@ -84,6 +86,8 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
             "For sanitized reasoning without repository access choose a text_only workspace "
             "and submit_text_completion. For specialized roles use list_agent_profiles then "
             "submit_profile_job. Use get_repository_grant before temporary inspection. "
+            "For opt-in read-only MCP calls inspect list_available_tools, then supply "
+            "assignment.mcp.inputs and optional tools. Only send approved lookup values. "
             "For embeddings or ranking check list_agent_profiles for create_embeddings, "
             "semantic_search and find_similar_jobs. All three return job IDs. "
             "Use purpose=test for validation. Report a skipped delegation with "
@@ -94,6 +98,9 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
             "Use get_job_progress for a compact status without model output."
         ),
     )
+
+    # FastMCP 1.x otherwise announces the SDK version during initialization.
+    server._mcp_server.version = __version__
 
     def register(name: str, annotations: ToolAnnotations):
         def decorate(function):
@@ -357,9 +364,67 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
 
     @register("list_agent_profiles", READ_LOCAL)
     def list_agent_profiles(workspace: Name) -> list[profiles.ProfileInfo]:
-        """List permitted roles, public sources, PDF and image capabilities and history limits."""
+        """List permitted roles, sources, attachments, approved MCP tools and history limits."""
         authorize("list_agent_profiles", workspace=workspace, scoped=True)
         return profiles.catalog(relay.settings, workspace)
+
+    @register("list_available_tools", READ_LOCAL)
+    def list_available_tools(workspace: Name, profile: Name) -> list[tool_access.ToolInfo]:
+        """List configured read-only tool aliases and required inputs for a profile."""
+        authorize("list_available_tools", workspace=workspace, scoped=True, right="submit")
+        return tool_access.catalog(relay.settings, workspace, profile)
+
+    @register("get_tool_permissions", READ_LOCAL)
+    def get_tool_permissions(workspace: Name, profile: Name) -> tool_access.Permissions:
+        """Check approved models, aliases and limits without contacting downstream servers."""
+        authorize("get_tool_permissions", workspace=workspace, scoped=True, right="submit")
+        return tool_access.permissions(relay.settings, workspace, profile)
+
+    @register("request_tool_access", READ_LOCAL)
+    def request_tool_access(
+        workspace: Name, profile: Name, mcp: ToolRequest
+    ) -> list[tool_access.ToolInfo]:
+        """Preview a job's effective tools. Reject ungranted aliases. No persistent changes."""
+        authorize("request_tool_access", workspace=workspace, scoped=True, right="submit")
+        return tool_access.resolve(relay.settings, workspace, profile, mcp)
+
+    @register("get_job_tool_history", READ_LOCAL)
+    def get_job_tool_history(job_id: JobId) -> list[ToolEvent]:
+        """Read job tool names, times and outcomes without arguments or responses."""
+        authorize(
+            "get_job_tool_history",
+            workspace=resource_workspace("jobs", job_id),
+            target=job_id,
+            scoped=True,
+        )
+        return tool_access.history(relay.store, job_id)
+
+    @register("get_tool_usage_report", READ_LOCAL)
+    def get_tool_usage_report(workspace: Name, days: ReportDays = 7) -> list[tool_access.ToolUsage]:
+        """Count your profile tool events by alias and outcome over the selected days."""
+        client = authorize("get_tool_usage_report", workspace=workspace, scoped=True)
+        return tool_access.report(relay.store, workspace, owner_for(client, workspace), days)
+
+    @register("submit_tool_enabled_job", QUEUE_JOB)
+    async def submit_tool_enabled_job(
+        workspace: Name,
+        task: Task,
+        assignment: Assignment,
+        request_id: RequestId | None = None,
+        endpoint: Name | None = None,
+        model: ModelId | None = None,
+        purpose: Purpose = "work",
+    ) -> JobDetail:
+        """Run a profile with assignment.mcp. List tools first. Use only approved inputs.
+
+        Omit tools for inherited access, narrow with tools, or use dynamic=true for
+        in-job access requests. This never expands server permissions.
+        """
+        if assignment.mcp is None:
+            raise RelayError("supply assignment.mcp for a tool-enabled job")
+        return await submit_profile_job(
+            workspace, task, assignment, request_id, endpoint, model, purpose
+        )
 
     @register("submit_profile_job", QUEUE_JOB)
     async def submit_profile_job(
@@ -379,6 +444,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         Architect and reasoner use task alone. To continue, set assignment.parent_job_id,
         reuse the profile and purpose. Automatic routes inherit the parent endpoint and model.
         For opt-in routes pin both again. Attachments are not replayed.
+        Opt in to MCP with assignment.mcp.inputs and optional tools after checking profile grants.
         """
         client = authorize("submit_profile_job", workspace=workspace, scoped=True, right="submit")
         return await relay.submit(
@@ -580,7 +646,10 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
             target=job_id,
             scoped=True,
         )
-        return relay.store.job(job_id)
+        job = relay.store.job(job_id)
+        if job.profile:
+            job.tool_history = tool_access.history(relay.store, job_id)
+        return job
 
     @register("wait_for_job", READ_LOCAL)
     async def wait_job(

@@ -1,0 +1,16 @@
+# Release notes and upgrades
+
+[Latest published release](https://github.com/simeononsecurity/agentrelay/releases/latest) · [All builds and assets](https://github.com/simeononsecurity/agentrelay/releases) · [Container tags](mcp-container.md#image-tags)
+
+| Version | Highlights | Upgrade guide |
+| --- | --- | --- |
+| [0.7.0](release-0.7.md) | Delegated MCP tools, per-job audit history and versioned HTTP identification | [Review tool grants](release-0.7.md#upgrade) |
+| [0.6.0](release-0.6.md) | Profiles, vision, embeddings, routing health and delegation reports | [Configure profiles](release-0.6.md#upgrade) |
+| [0.5.0](release-0.5.md) | Model pricing, selection guidance and optional overflow | [Review routes](release-0.5.md#upgrade) |
+| [0.4.0](release-0.4.md) | Submission recovery, progress polling and [provider compatibility](research-0.4.md) | [Update clients](release-0.4.md#upgrade) |
+| [0.3.0](release-0.3.md) | Service health and distributed workers | [Update services](release-0.3.md#upgrade) |
+| [0.2.0](release-0.2.md) | Combined verification, benchmark routing, budgets and authenticated remote MCP | [Plan migration](release-0.2.md#start-an-upgrade) |
+
+The table follows the source tree. Check published releases for available binaries and tags.
+
+[Back to AgentRelay](../README.md)

@@ -38,7 +38,16 @@ class RelayError(RuntimeError):
     """An actionable failure safe to display to a local MCP client."""
 
 
+class ToolRequest(StrictModel):
+    inputs: dict[Name, Annotated[str, Field(min_length=1, max_length=1024)]] = Field(
+        default_factory=dict, max_length=16
+    )
+    tools: list[Name] | None = Field(default=None, min_length=1, max_length=16)
+    dynamic: bool = False
+
+
 class Assignment(StrictModel):
+    mcp: ToolRequest | None = Field(default=None, exclude_if=lambda v: v is None)
     texts: EmbeddingTexts | None = Field(default=None, exclude_if=lambda v: v is None)
     top_k: TopK | None = Field(default=None, exclude_if=lambda v: v is None)
     profile: Name
@@ -189,7 +198,14 @@ class RouteDecision(BaseModel):
     evidence: list[EvidenceSample] = Field(default_factory=list)
 
 
+class ToolEvent(BaseModel):
+    tool: str
+    outcome: str
+    occurred_at: float
+
+
 class JobDetail(JobSummary):
+    tool_history: list[ToolEvent] = Field(default_factory=list)
     grant_id: JobId | None = None
     runner: Runner = "builtin"
     checks: list[CheckResult] = Field(default_factory=list)

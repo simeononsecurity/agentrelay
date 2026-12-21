@@ -46,6 +46,8 @@ class Relay:
             self.settings.profiles.get(request.assignment.profile) if request.assignment else None
         )
         needs_vision = profile is not None and profile.role == "vision"
+        use_mcp = request.assignment is not None and request.assignment.mcp is not None
+        policy = None
         needs_embeddings = profile is not None and profile.role in embeddings.ROLES
         allowed = self.settings.endpoints.keys()
         requires_prices = False
@@ -75,6 +77,7 @@ class Relay:
                 ):
                     raise RelayError("OpenCode proposals require at least one configured check")
             allowed = self.settings.endpoints.keys() & set(workspace.endpoints)
+            policy = workspace.mcp
             if needs_embeddings:
                 allowed = allowed & {workspace.embedding_endpoint}
             requires_prices = workspace.budget.daily_spend_micros is not None
@@ -89,6 +92,7 @@ class Relay:
             )
             for model, model_config in sorted(config.models.items())
             if (request.model is None or model == request.model)
+            and (not use_mcp or (policy and model in policy.models.get(name, [])))
             and (not needs_vision or model_config.vision)
             and (needs_embeddings == bool(model_config.embedding_dimensions))
             and (request.mode == "complete" or model_config.tools)

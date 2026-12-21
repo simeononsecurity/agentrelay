@@ -11,6 +11,7 @@ from urllib.parse import quote
 
 import httpx
 
+from . import USER_AGENT
 from .config import Sandbox, Source
 from .domain import RelayError
 from .sandbox import Docker, SandboxError, receive, send
@@ -35,7 +36,7 @@ async def search(source: Source, query: str) -> list[dict[str, str]]:
                 trust_env=False,
                 timeout=10,
                 headers={
-                    "User-Agent": "AgentRelay/1.0 (https://github.com/simeononsecurity/agentrelay)",
+                    "User-Agent": USER_AGENT,
                     "Accept-Encoding": "identity",
                 },
             ) as client,

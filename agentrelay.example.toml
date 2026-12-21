@@ -47,6 +47,7 @@ context_tokens = 32768
 # See docs/profiles.md for all roles, offline image, PDF and numeric processing,
 # public search and temporary repository grants.
 # See docs/embeddings.md for a separately granted embedding endpoint and search roles.
+# See docs/delegated-tools.md for optional read-only MCP grants per profile.
 # [profiles.critic]
 # role = "reviewer"
 # instructions = "Rank findings by impact and cite supporting evidence."

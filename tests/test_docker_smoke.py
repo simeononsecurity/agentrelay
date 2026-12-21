@@ -12,6 +12,8 @@ import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from agentrelay import USER_AGENT
+
 pytestmark = pytest.mark.skipif(
     os.environ.get("AGENTRELAY_DOCKER_SMOKE") != "1",
     reason="requires the local pinned AgentRelay Docker image",
@@ -116,6 +118,7 @@ class InferenceFixture(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
+        assert self.headers.get_all("User-Agent") == [USER_AGENT]
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         assert body["stream"] is True
         if self.path == "/openai/v1/chat/completions":

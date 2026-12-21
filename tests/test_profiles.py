@@ -285,6 +285,9 @@ def test_public_search_is_bounded_and_cited(relay, monkeypatch, source):
     client = httpx.AsyncClient
 
     def search(req):
+        from agentrelay import USER_AGENT
+
+        assert req.headers["user-agent"] == USER_AGENT
         seen.append(str(req.url))
         assert req.url.host in {"en.wikipedia.org", "api.crossref.org"}
         assert "Assess" not in str(req.url) and "oranges" in str(req.url)

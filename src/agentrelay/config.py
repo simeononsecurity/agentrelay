@@ -9,9 +9,10 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .remote_config import RemoteConfig
+from .remote_config import RemoteConfig, canonical_origin
 
 Name = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_-]{0,62}$")]
+ArgumentName = Annotated[str, Field(pattern=r"^[a-zA-Z_][a-zA-Z0-9_.-]{0,127}$")]
 ModelId = Annotated[str, Field(min_length=1, max_length=160)]
 EnvName = Annotated[str, Field(pattern=r"^[A-Z_][A-Z0-9_]*$")]
 SelectionMode = Literal["auto", "explicit", "overflow"]
@@ -235,6 +236,46 @@ class Profile(StrictModel):
     instructions: str = Field(default="", max_length=1500)
 
 
+class MCPServer(StrictModel):
+    url: str = Field(min_length=1, max_length=2048)
+    token_env: EnvName | None = None
+    timeout_s: float = Field(default=20, ge=1, le=90)
+
+    @model_validator(mode="after")
+    def validate_url(self) -> "MCPServer":
+        u = urlsplit(self.url)
+        if (
+            not u.hostname
+            or u.query
+            or u.fragment
+            or "@" in u.netloc
+            or "\\" in self.url
+            or any(not 33 <= ord(c) <= 126 for c in self.url)
+        ):
+            raise ValueError("use a fixed MCP URL without credentials, query or fragment")
+        canonical_origin(f"{u.scheme}://{u.netloc}")
+        return self
+
+
+class MCPTool(StrictModel):
+    server: Name
+    name: str = Field(pattern=r"^[a-zA-Z0-9_.-]{1,128}$")
+    description: str = Field(min_length=1, max_length=320)
+    bindings: dict[ArgumentName, Name] = Field(default_factory=dict, max_length=12)
+    constants: dict[ArgumentName, str | int | bool] = Field(default_factory=dict, max_length=12)
+    allow_unannotated: bool = False
+    visibility: Literal["public", "private"] = "public"
+    counts_only: bool = False
+
+
+class MCPPolicy(StrictModel):
+    profiles: dict[Name, list[Name]] = Field(min_length=1, max_length=64)
+    models: dict[Name, list[ModelId]] = Field(min_length=1, max_length=32)
+    max_calls: int = Field(default=3, ge=1, le=8)
+    max_seconds: float = Field(default=45, ge=1, le=180)
+    result_chars: int = Field(default=4000, ge=256, le=12000)
+
+
 class ProviderBackoff(StrictModel):
     fallback_endpoints: list[Name] = Field(min_length=1, max_length=32)
     samples: int = Field(default=3, ge=2, le=20)
@@ -243,6 +284,7 @@ class ProviderBackoff(StrictModel):
 
 
 class Workspace(StrictModel):
+    mcp: MCPPolicy | None = None
     embedding_endpoint: Name | None = None
     provider_backoff: ProviderBackoff | None = None
     profiles: list[Name] = Field(default_factory=list, max_length=32)
@@ -279,6 +321,8 @@ class Workspace(StrictModel):
             raise ValueError("image processing requires a retention period")
         if self.embedding_endpoint and not (self.text_only and self.retention_days):
             raise ValueError("embeddings require a text-only workspace with retention")
+        if self.mcp and not (self.text_only and self.retention_days):
+            raise ValueError("MCP profiles require a text-only workspace with retention")
         if self.text_only or self.temporary:
             if self.text_only and self.temporary:
                 raise ValueError("temporary repositories cannot be text-only")
@@ -327,6 +371,8 @@ class Pool(StrictModel):
 
 
 class Settings(StrictModel):
+    mcp_servers: dict[Name, MCPServer] = Field(default_factory=dict, max_length=64)
+    mcp_tools: dict[Name, MCPTool] = Field(default_factory=dict, max_length=256)
     profiles: dict[Name, Profile] = Field(default_factory=dict, max_length=64)
     state_dir: str = ".agentrelay"
     max_active: int = Field(default=8, ge=1, le=64)
@@ -351,6 +397,31 @@ class Settings(StrictModel):
 
     @model_validator(mode="after")
     def check_links(self) -> "Settings":
+        for alias, tool in self.mcp_tools.items():
+            if tool.server not in self.mcp_servers or tool.constants.keys() & tool.bindings.keys():
+                raise ValueError("invalid MCP tool server or conflicting argument bindings")
+            if alias == "request_tool_access" or tool.name.lower().endswith(
+                (
+                    "submit_profile_job",
+                    "submit_tool_enabled_job",
+                    "submit_workspace_job",
+                    "submit_text_completion",
+                    "submit_job_batch",
+                    "run_agent",
+                    "local_complete",
+                    "submit_batch",
+                    "request_tool_access",
+                )
+            ):
+                raise ValueError("recursive delegation is prohibited")
+        secrets = {e.key_env for e in self.endpoints.values()} | {self.postgres_dsn_env}
+        if self.remote:
+            secrets.update(c.token_env for c in self.remote.clients.values())
+        values = {os.getenv(k) for k in secrets if k} - {None, ""}
+        for server in self.mcp_servers.values():
+            key = server.token_env
+            if key and (key in secrets or os.getenv(key) in values):
+                raise ValueError("MCP servers require dedicated credentials")
         if self.postgres_dsn_env and (
             self.postgres_dsn_env in {endpoint.key_env for endpoint in self.endpoints.values()}
             or (
@@ -391,6 +462,31 @@ class Settings(StrictModel):
         for name, workspace in self.workspaces.items():
             if set(workspace.profiles) - self.profiles.keys():
                 raise ValueError("unknown agent profile")
+            if workspace.mcp:
+                for profile, aliases in workspace.mcp.profiles.items():
+                    if (
+                        profile not in workspace.profiles
+                        or not 1 <= len(aliases) <= 16
+                        or len(set(aliases)) != len(aliases)
+                        or set(aliases) - self.mcp_tools.keys()
+                        or self.profiles[profile].role
+                        in {"create_embeddings", "semantic_search", "find_similar_jobs"}
+                    ):
+                        raise ValueError("invalid MCP profile or tool grant")
+                    if len({self.mcp_tools[a].visibility for a in aliases}) != 1:
+                        raise ValueError("separate public and private MCP tools by profile")
+                for endpoint, models in workspace.mcp.models.items():
+                    if (
+                        endpoint not in workspace.endpoints
+                        or endpoint not in self.endpoints
+                        or not models
+                        or any(
+                            m not in self.endpoints[endpoint].models
+                            or not self.endpoints[endpoint].models[m].tools
+                            for m in models
+                        )
+                    ):
+                        raise ValueError("MCP routes require granted tool-capable models")
             if workspace.temporary and self.postgres_dsn_env:
                 raise ValueError("temporary repositories require local SQLite workers")
             if (workspace.allow_pdf or workspace.allow_analysis or workspace.allow_images) and (
@@ -483,6 +579,9 @@ class Settings(StrictModel):
             del policy["profile_sandbox"]
         if not policy["profiles"]:
             del policy["profiles"]
+        for key in ("mcp_tools", "mcp_servers"):
+            if not policy[key]:
+                del policy[key]
         if policy["sandbox"] is None:
             del policy["sandbox"]
         for endpoint in policy["endpoints"].values():
@@ -514,6 +613,7 @@ class Settings(StrictModel):
                 "allow_pdf",
                 "allow_images",
                 "embedding_endpoint",
+                "mcp",
                 "allow_analysis",
                 "temporary",
             ):

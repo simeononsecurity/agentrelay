@@ -210,6 +210,9 @@ def test_two_endpoints_run_concurrently_with_capacity_and_distinct_auth(tmp_path
         dispatch_order = []
 
         async def handler(request):
+            from agentrelay import USER_AGENT
+
+            assert request.headers["user-agent"] == USER_AGENT
             payload = json.loads(request.content)
             dispatch_order.append(payload["messages"][-1]["content"])
             if request.url.host == "one.invalid":

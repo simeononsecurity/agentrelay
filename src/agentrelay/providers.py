@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from . import USER_AGENT
 from .config import Endpoint
 from .controls import BudgetMeter
 from .domain import ProbeInfo, RelayError
@@ -191,6 +192,7 @@ class Provider:
         if key and not all(33 <= ord(char) <= 126 for char in key):
             raise ProviderError("endpoint credential contains invalid header characters")
         headers = {
+            "User-Agent": USER_AGENT,
             "Accept": "text/event-stream, application/json" if events else "application/json",
             "Accept-Encoding": "identity",
         }

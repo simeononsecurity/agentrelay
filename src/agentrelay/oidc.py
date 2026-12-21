@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import httpx
 import jwt
 
+from . import USER_AGENT
 from .remote_config import OIDCConfig, OIDCUser
 
 
@@ -29,7 +30,9 @@ class OIDCVerifier:
         data = bytearray()
         async with (
             asyncio.timeout(5),
-            httpx.AsyncClient(trust_env=False, follow_redirects=False) as client,
+            httpx.AsyncClient(
+                trust_env=False, follow_redirects=False, headers={"User-Agent": USER_AGENT}
+            ) as client,
             client.stream("GET", self.config.jwks_url) as response,
         ):
             response.raise_for_status()
