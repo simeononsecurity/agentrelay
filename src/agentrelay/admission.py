@@ -3,6 +3,7 @@
 import json
 import os
 import stat
+import time
 from pathlib import Path
 
 from .config import GpuAdmission
@@ -18,9 +19,44 @@ def start_ticks(pid: int) -> int | None:
         return None
 
 
+def capacity_hint(config: GpuAdmission | None) -> tuple[str, int]:
+    """Local advisory data only. It never grants access or overrides another lease."""
+    if not config or not config.capacity_file:
+        return "unknown", 0
+    try:
+        fd = os.open(config.capacity_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid not in (0, os.geteuid())
+                or info.st_mode & 0o022
+                or not 0 <= time.time() - info.st_mtime <= 15
+            ):
+                return "unknown", 0
+            raw = stream.read(1025)
+            if len(raw) > 1024:
+                return "unknown", 0
+            data = json.loads(raw)
+            if isinstance(data, dict) and data.get("runtime_id") == config.runtime_id:
+                state, delay = data.get("state"), data.get("startup_s")
+                if (
+                    state in ("busy", "unleased", "resident")
+                    and type(delay) is int
+                    and 0 <= delay <= 300
+                ):
+                    return state, delay
+    except (OSError, ValueError, RecursionError):
+        pass
+    return "unknown", 0
+
+
 def gpu_admission(config: GpuAdmission | None) -> Admission:
     if config is None or not Path("/proc/self/stat").is_file():
         return "unknown"
+    hint, _ = capacity_hint(config)
+    if hint == "busy":
+        return "busy"
     folder = Path(config.directory)
     owned = 0
     try:
@@ -53,4 +89,6 @@ def gpu_admission(config: GpuAdmission | None) -> Admission:
             owned += 1
     except (OSError, ValueError, IndexError, RecursionError, OverflowError):
         return "unknown"
+    if hint == "unleased" and owned:
+        return "unleased"
     return "resident" if owned == len(config.gpu_ids) else "unknown" if owned else "unleased"

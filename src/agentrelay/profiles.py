@@ -6,7 +6,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from . import embeddings, profile_tools, tool_access
+from . import embeddings, profile_tools, reliability, tool_access
 from .config import Name, Role, Settings, Source
 from .domain import JobRequest, RelayError
 from .store import Store
@@ -259,7 +259,7 @@ async def prepare(
     if a.public_query:
         rows = await profile_tools.search(a.source, a.public_query)
         if not rows:
-            raise RelayError("research source returned no evidence")
+            raise reliability.EvidenceFailure(True)
         data = {f"[{i}]": row for i, row in enumerate(rows, 1)}
         suffix = SOURCE_SECTION + "\n".join(
             f"{ref} {row['url']}\n    {safe_excerpt(row['title'])}\n"

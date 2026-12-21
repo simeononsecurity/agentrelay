@@ -31,6 +31,7 @@ class Performance:
     evidence: EvidenceSample
     runtime: float | None
     queue: float
+    throughput: float | None = None
 
 
 def performance(store, workspace, owner, category):
@@ -39,6 +40,38 @@ def performance(store, workspace, owner, category):
         now = store.database_now(conn)
         rows = conn.execute(
             """
+            WITH scoped AS (
+                SELECT id,endpoint,model,status,started_at,finished_at,submitted_at,
+                       routing,failure_kind,usage
+                FROM jobs WHERE workspace=? AND owner IS NOT DISTINCT FROM ?
+                  AND finished_at BETWEEN ? AND ? AND started_at IS NOT NULL
+                  AND json_extract(request, '$.purpose')='work'
+                  AND json_extract(request, '$.evaluation') IS NULL
+                  AND json_extract(routing, '$.task_class')=?
+                  AND status IN ('succeeded','failed')
+                  AND endpoint IS NOT NULL AND model IS NOT NULL
+            ), attempts AS (
+                SELECT id,endpoint,model,status,
+                       COALESCE(CAST(json_extract(routing, '$.retry_started_at') AS REAL),
+                                started_at) AS started_at,
+                       finished_at,submitted_at,usage
+                FROM scoped s WHERE (json_extract(routing, '$.retry.endpoint') IS NULL
+                    OR json_extract(routing, '$.retry_started_at') IS NOT NULL)
+                    AND (status='succeeded' OR (status='failed' AND
+                    failure_kind IN ('verification','provider','timeout','model')))
+                    AND NOT (json_extract(s.routing, '$.task_class')='tools'
+                      AND EXISTS (SELECT 1 FROM remote_audit a WHERE a.target=s.id
+                          AND a.client_id='worker' AND a.issue='empty')
+                      AND NOT EXISTS (SELECT 1 FROM remote_audit a WHERE a.target=s.id
+                          AND a.client_id='worker' AND substr(a.action,1,4)='mcp.'
+                          AND a.outcome='succeeded'))
+                UNION ALL
+                SELECT id,json_extract(routing, '$.retry.endpoint'),
+                       json_extract(routing, '$.retry.model'),
+                       'failed',started_at,
+                       CAST(json_extract(routing, '$.retry.failed_at') AS REAL),submitted_at,usage
+                FROM scoped WHERE json_extract(routing, '$.retry.endpoint') IS NOT NULL
+            )
             SELECT endpoint,model,COUNT(*),
                 SUM(CASE WHEN status='succeeded' AND
                   (? <> 'tools' OR EXISTS (
@@ -46,26 +79,24 @@ def performance(store, workspace, owner, category):
                       AND substr(a.action,1,4)='mcp.' AND a.outcome='succeeded'
                   )) THEN 1 ELSE 0 END),
                 AVG(CASE WHEN status='succeeded' THEN finished_at-started_at END),
-                AVG(started_at-submitted_at)
-            FROM jobs j WHERE workspace=? AND owner IS NOT DISTINCT FROM ?
-              AND finished_at BETWEEN ? AND ? AND started_at IS NOT NULL
-              AND json_extract(request, '$.purpose')='work'
-              AND json_extract(request, '$.evaluation') IS NULL
-              AND json_extract(routing, '$.task_class')=?
-              AND endpoint IS NOT NULL AND model IS NOT NULL
-              AND (status='succeeded' OR (status='failed' AND
-                   failure_kind IN ('verification','provider','timeout','worker')))
+                AVG(started_at-submitted_at),
+                AVG(CASE WHEN status='succeeded' AND finished_at-started_at >= 1
+                      AND CAST(json_extract(usage, '$.output_tokens') AS BIGINT)>0
+                    THEN CAST(json_extract(usage, '$.output_tokens') AS REAL)
+                         /(finished_at-started_at) END)
+            FROM attempts j
             GROUP BY endpoint,model
         """,
-            (category, workspace, owner, now - 30 * 86400, now, category),
+            (workspace, owner, now - 30 * 86400, now, category, category),
         ).fetchall()
     return {
         (e, m): Performance(
             EvidenceSample(endpoint=e, model=m, samples=n, passed=p),
             round(max(0, float(run)), 2) if run is not None else None,
             round(max(0, float(wait)), 2),
+            float(speed) if speed else None,
         )
-        for e, m, n, p, run, wait in rows
+        for e, m, n, p, run, wait, speed in rows
     }
 
 
@@ -131,7 +162,8 @@ def recommend(relay: Relay, owners, category: TaskClass, profile, tool, inputs, 
             r
             for r in relay.routes(req)
             if not r.model_config.context_tokens
-            or (inputs or 0) + (outputs or 0) <= r.model_config.context_tokens
+            or (inputs or 0) + (outputs if outputs is not None else r.config.max_output_tokens)
+            <= r.model_config.context_tokens
         ]
         if not routes:
             continue

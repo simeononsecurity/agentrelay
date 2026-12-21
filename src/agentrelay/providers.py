@@ -122,6 +122,7 @@ class Provider:
         self.client = client
         self.endpoint = endpoint
         self.budget = budget
+        self.latencies: list[int] = []
 
     def settle_budget(self, counts: tuple[int | None, int | None]) -> None:
         if self.budget is not None:
@@ -233,6 +234,7 @@ class Provider:
                 raise ProviderError("request must fit the configured single-response output budget")
             self.budget.reserve(len(content), requested)
         timeout = min(self.endpoint.timeout_s, 10) if method == "GET" else self.endpoint.timeout_s
+        started = time.monotonic()
         try:
             async with (
                 asyncio.timeout(timeout),
@@ -259,6 +261,9 @@ class Provider:
             raise ProviderError("endpoint request timed out", cooldown=True) from None
         except httpx.RequestError:
             raise ProviderError("endpoint transport failed", cooldown=True) from None
+        finally:
+            if method == "POST":
+                self.latencies.append(round(1000 * (time.monotonic() - started)))
 
     async def request(
         self,
@@ -318,13 +323,13 @@ class Provider:
             latency_ms=int((time.monotonic() - started) * 1000),
         )
 
-    async def turn(
+    def payload(
         self,
         model: str,
         system: str,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
-    ) -> Turn:
+    ) -> tuple[str, dict[str, Any]]:
         anthropic = self.endpoint.protocol == "anthropic"
         payload: dict[str, Any] = {"model": model}
         if anthropic:
@@ -357,9 +362,45 @@ class Provider:
                     }
                     for t in tools
                 ]
+        return path, payload
+
+    def fits(self, model, system, messages, tools):
+        from .reliability import estimate
+
+        _, payload = self.payload(model, system, messages, tools)
+        if len(json.dumps(payload, separators=(",", ":"))) > self.endpoint.max_request_bytes:
+            return False
+        config = self.endpoint.models[model]
+        if not config.context_tokens:
+            return True
+        # Avoid treating encoded image bytes as text. Retain the accompanying prompt.
+        images = 0
+        prompt = []
+        for message in messages:
+            content = message.get("content")
+            if isinstance(content, list):
+                text = [
+                    part
+                    for part in content
+                    if not (isinstance(part, dict) and part.get("type") in ("image", "image_url"))
+                ]
+                images += len(content) - len(text)
+                message = dict(message, content=text)
+            prompt.append(message)
+        size = estimate(json.dumps(dict(payload, messages=prompt), ensure_ascii=False))
+        return size + 1024 * images + self.endpoint.max_output_tokens <= config.context_tokens
+
+    async def turn(
+        self, model: str, system: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
+    ) -> Turn:
+        path, payload = self.payload(model, system, messages, tools)
         result = await self.request("POST", path, payload)
         try:
-            turn = self._anthropic_turn(result) if anthropic else self._openai_turn(result)
+            turn = (
+                self._anthropic_turn(result)
+                if self.endpoint.protocol == "anthropic"
+                else self._openai_turn(result)
+            )
             if (
                 len(turn.calls) > 12
                 or len({call.id for call in turn.calls}) != len(turn.calls)
@@ -377,7 +418,9 @@ class Provider:
     @staticmethod
     def _openai_turn(result: dict[str, Any]) -> Turn:
         choice = result["choices"][0]
-        if choice["finish_reason"] in {"length", "content_filter"}:
+        if choice["finish_reason"] == "content_filter":
+            raise ProviderError("endpoint blocked generation by policy")
+        if choice["finish_reason"] == "length":
             raise ProviderError("endpoint stopped before completion; check output limits or policy")
         message = choice["message"]
         raw_calls = message.get("tool_calls") or []
@@ -409,6 +452,8 @@ class Provider:
 
     @staticmethod
     def _anthropic_turn(result: dict[str, Any]) -> Turn:
+        if result["stop_reason"] == "refusal":
+            raise ProviderError("endpoint blocked generation by policy")
         if result["stop_reason"] not in {"end_turn", "tool_use", "stop_sequence"}:
             raise ProviderError("endpoint stopped before completion; check output limits or policy")
         blocks = result["content"]

@@ -302,3 +302,10 @@ def test_postgres_backoff_evidence(postgres, tmp_path):
     from test_provider_backoff import exercise_health, settings
 
     exercise_health(postgres[0], Settings.model_validate(settings(tmp_path)))
+
+
+def test_recovery_across_workers(postgres, tmp_path):
+    from test_reliability import exercise_recovery, setup
+
+    first, second = postgres
+    asyncio.run(exercise_recovery(setup(tmp_path, first), observer=second))

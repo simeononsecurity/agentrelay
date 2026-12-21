@@ -146,3 +146,13 @@ summary {cursor:pointer;width:fit-content}
   #refresh {grid-column:3}
   .title {flex-wrap:wrap;gap:4px}
 }
+.targets {display:flex;flex-wrap:wrap;justify-content:space-between;gap:10px 18px;margin:17px 4px}
+.targets div {display:flex;align-items:baseline;gap:7px}
+.targets .pass {color:var(--jade)}
+.targets .miss {color:var(--warning)}
+.spark svg {width:108px;vertical-align:middle}
+@media(max-width:620px) {
+  .targets {display:grid;grid-template-columns:repeat(2,1fr);margin:14px 0}
+  .targets div {display:grid;grid-template-columns:1fr 1fr;gap:1px 5px}
+  .targets div small:first-child {grid-column:span 2}
+}

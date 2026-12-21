@@ -12,11 +12,20 @@ from uuid import uuid4
 import httpx
 from pydantic import ValidationError
 
-from . import embeddings, grants, profiles, tool_access
+from . import embeddings, grants, profiles, reliability, tool_access
 from .admission import gpu_admission
 from .combined import combine
 from .controls import BudgetExceeded, BudgetMeter
-from .domain import CheckResult, EvidenceSample, JobRequest, ProtectedCheckResult, RelayError, Usage
+from .domain import (
+    CheckResult,
+    EvidenceSample,
+    JobRequest,
+    ProtectedCheckResult,
+    RelayError,
+    Retry,
+    RouteDecision,
+    Usage,
+)
 from .evidence import case_key, samples
 from .planning import performance, task_class
 from .providers import Provider, ProviderError, ToolCall, endpoint_client
@@ -147,6 +156,17 @@ class Worker:
                     )
                 continue
             request = JobRequest.model_validate_json(row["request"])
+            prior = RouteDecision.model_validate_json(row["routing"]) if row["routing"] else None
+            elapsed = 0
+            if prior:
+                with self.store.connect() as conn:
+                    now = self.store.database_now(conn)
+                elapsed = now - row["started_at"]
+                if elapsed >= self.settings.max_runtime_s:
+                    self.store.reject(job_id, "retry exceeded job deadline", kind="timeout")
+                    continue
+                if now < prior.retry.failed_at + 1:
+                    continue
             runner = "opencode" if request.mode == "combine" else request.runner
             if runner not in self.settings.worker_runners or (
                 self.settings.worker_workspaces is not None
@@ -199,7 +219,22 @@ class Worker:
                         )
                     measured = observations[cohort]
                 routes = self.relay.routes(request)
-                overflow = workspace.overflow if workspace else None
+                tokens, wire = reliability.size(request)
+                if prior:
+                    routes = [r for r in routes if reliability.local(request, r, workspace)]
+                fitting = [r for r in routes if reliability.fits(r, tokens, wire)]
+                reduced = len(fitting) != len(routes)
+                routes = fitting or [
+                    r for r in routes if reliability.splittable(request, r, workspace)
+                ]
+                if not routes:
+                    self.store.reject(
+                        job_id,
+                        "no eligible route fits the estimated context or byte budget",
+                        kind="context",
+                    )
+                    continue
+                overflow = workspace.overflow if workspace and not prior and not reduced else None
                 if request.endpoint or request.model or request.evaluation or request.assignment:
                     overflow = None
                 if self.settings.worker_endpoints is not None:
@@ -219,6 +254,7 @@ class Worker:
                         Route(overflow.endpoint, model, config, config.models[model])
                         for model in overflow.models
                     ]
+                    extra = [r for r in extra if reliability.fits(r, tokens, wire)]
                 health = None
                 category = task_class(self.settings, request)
                 adaptive = (
@@ -226,8 +262,6 @@ class Worker:
                     and workspace.adaptive_min_samples
                     and request.purpose == "work"
                     and not request.evaluation
-                    and not request.endpoint
-                    and not request.model
                     and measured is None
                 )
                 stats = None
@@ -259,6 +293,23 @@ class Worker:
                             if gpu_admission(self.settings.endpoints[name].gpu_admission) == "busy"
                         )
                     health = health_by_owner[scope]
+                if prior and not request.endpoint and not request.model:
+                    alternatives = [r for r in routes if r.endpoint != prior.retry.endpoint]
+                    if alternatives:
+                        alternative = select_route(
+                            request,
+                            alternatives,
+                            occupied,
+                            occupied_pools,
+                            self.settings.pools,
+                            self.cooldown_until,
+                            time.monotonic(),
+                            health=health,
+                            performance=stats,
+                            min_samples=workspace.adaptive_min_samples or 5,
+                        )
+                        if alternative.route:
+                            routes = alternatives
                 route, decision, has_credential = select_route(
                     request,
                     routes,
@@ -286,6 +337,63 @@ class Worker:
                 if route is None:
                     continue
                 decision.task_class = category
+                decision.estimated_input_tokens = tokens
+                history = stats.get((route.endpoint, route.model)) if stats else None
+                if history and history.evidence.samples < workspace.adaptive_min_samples:
+                    history = None
+                decision.timeout_s = min(
+                    self.settings.max_runtime_s - elapsed,
+                    reliability.duration(
+                        route,
+                        tokens,
+                        history.runtime if history else None,
+                        history.throughput if history else None,
+                    ),
+                )
+                decision.required_count = (
+                    len(request.assignment.mcp.required or ())
+                    if request.assignment and request.assignment.mcp
+                    else 0
+                )
+                if prior:
+                    decision.retry = prior.retry
+                    decision.reason = "retry"
+                    decision.pin_assessment = prior.pin_assessment
+                elif request.endpoint or request.model:
+                    decision.pin_assessment = "restricted"
+                    if (
+                        adaptive
+                        and route.config.selection == "auto"
+                        and not (request.assignment and request.assignment.parent_job_id)
+                    ):
+                        auto = request.model_copy(update={"endpoint": None, "model": None})
+                        allowed = [
+                            r
+                            for r in self.relay.routes(auto)
+                            if reliability.fits(r, tokens, wire)
+                            and (
+                                self.settings.worker_endpoints is None
+                                or r.endpoint in self.settings.worker_endpoints
+                            )
+                        ]
+                        suggested = select_route(
+                            auto,
+                            allowed,
+                            occupied,
+                            occupied_pools,
+                            self.settings.pools,
+                            self.cooldown_until,
+                            time.monotonic(),
+                            health=health,
+                            performance=stats,
+                            min_samples=workspace.adaptive_min_samples,
+                        ).route
+                        if suggested:
+                            decision.pin_assessment = (
+                                "aligned" if suggested == route else "different"
+                            )
+                elif reduced and decision.reason != "recovery_probe":
+                    decision.reason = "context_fit"
                 saturated = []
                 if decision and decision.reason == "capacity_overflow":
                     for candidate in decision.candidates:
@@ -314,7 +422,15 @@ class Worker:
                     route.model,
                     decision,
                     worker_id=self.id,
-                    endpoint_limit=route.config.capacity,
+                    prior_routing=row["routing"],
+                    endpoint_limit=1
+                    if (
+                        health
+                        and (route.endpoint, route.model) in health.recovering
+                        and not request.endpoint
+                        and not request.model
+                    )
+                    else route.config.capacity,
                     pool_endpoints=members,
                     pool_limit=self.settings.pools[pool].capacity if pool else None,
                     saturated=saturated,
@@ -324,7 +440,9 @@ class Worker:
                 ):
                     continue
                 task = asyncio.create_task(
-                    self.execute(job_id, request, commit, route, clients[route.endpoint])
+                    self.execute(
+                        job_id, request, commit, route, clients[route.endpoint], decision, elapsed
+                    )
                 )
                 occupied[route.endpoint] += 1
                 if route.config.pool:
@@ -345,12 +463,14 @@ class Worker:
         commit: str | None,
         route: Route | None,
         client: httpx.AsyncClient | None,
+        decision: RouteDecision | None = None,
+        elapsed: float = 0,
     ) -> None:
-        usage = Usage()
-        finish = partial(self.store.finish, worker_id=self.id)
+        usage = Usage(requests=int(bool(decision and decision.retry)))
+        finish = partial(self.store.finish, worker_id=self.id, routing=decision)
         conflicts: list[str] = []
         try:
-            async with asyncio.timeout(self.settings.max_runtime_s):
+            async with asyncio.timeout(self.settings.max_runtime_s - elapsed):
                 snapshot = None
                 workspace = (
                     self.settings.workspaces.get(request.workspace) if request.workspace else None
@@ -408,7 +528,14 @@ class Worker:
                             workspace.budget,
                             route.model_config,
                         )
-                    provider = Provider(client, route.config, budget)
+                    config = (
+                        route.config.model_copy(update={"timeout_s": decision.timeout_s})
+                        if decision
+                        else route.config
+                    )
+                    provider = Provider(client, config, budget)
+                    if decision:
+                        provider.latencies = decision.latency_ms
                     if route.model_config.embedding_dimensions:
                         patch = None
                         role = profiles.validate(self.settings, request)
@@ -439,7 +566,9 @@ class Worker:
                         result, patch, checks = proposal.text, proposal.patch, proposal.checks
                         protected_checks = proposal.protected_checks
                     else:
-                        result = await self.agent(request, route, provider, snapshot, usage, job_id)
+                        result = await self.agent(
+                            request, route, provider, snapshot, usage, job_id, decision
+                        )
                         patch = await snapshot.patch() if snapshot else None
                 paths = sorted(snapshot.changes) if snapshot else []
         except asyncio.CancelledError:
@@ -464,7 +593,44 @@ class Worker:
         except ProviderError as error:
             if error.cooldown and route is not None:
                 self.cooldown_until[route.endpoint] = time.monotonic() + self.settings.cooldown_s
-            finish(job_id, "failed", usage, error=str(error), failure_kind="provider")
+            cause = reliability.retry_cause(error)
+            if (
+                cause
+                and route
+                and decision
+                and not decision.retry
+                and not decision.segments
+                and usage.requests == 1
+                and reliability.local(request, route, workspace)
+            ):
+                decision.retry = Retry(
+                    endpoint=route.endpoint,
+                    model=route.model,
+                    reason=decision.reason,
+                    cause=cause,
+                    failed_at=0,
+                    latency_ms=decision.latency_ms[0] if decision.latency_ms else None,
+                )
+                if self.store.retry(job_id, self.id, decision, usage):
+                    return
+                decision.retry = None
+            finish(
+                job_id,
+                "failed",
+                usage,
+                error=str(error),
+                failure_kind=reliability.provider_kind(error),
+            )
+        except reliability.ContextLimit as error:
+            finish(job_id, "failed", usage, error=str(error), failure_kind="context")
+        except reliability.EvidenceFailure as error:
+            finish(
+                job_id,
+                "failed",
+                usage,
+                error=str(error),
+                failure_kind="empty_evidence" if error.empty else "tool",
+            )
         except tool_access.MissingEvidence as error:
             finish(job_id, "failed", usage, error=str(error), failure_kind="verification")
         except RelayError as error:
@@ -473,7 +639,11 @@ class Worker:
                 "failed",
                 usage,
                 error=str(error),
-                failure_kind="sandbox" if isinstance(error, SandboxError) else "policy",
+                failure_kind="sandbox"
+                if isinstance(error, SandboxError)
+                else "model"
+                if str(error).startswith(("model ", "job reached its turn limit"))
+                else "policy",
             )
         except Exception as error:
             LOG.error("job %s internal failure (%s)", job_id, type(error).__name__)
@@ -525,6 +695,7 @@ class Worker:
         snapshot: Snapshot | None,
         usage: Usage,
         job_id: str,
+        decision: RouteDecision | None,
     ) -> str:
         local_tools = snapshot.specs() if snapshot else []
         tools = local_tools
@@ -554,23 +725,20 @@ class Worker:
                 for alias in delegated.req.required or ():
                     evidence, failed = await delegated.invoke(ToolCall("required", alias, {}))
                     if failed:
-                        raise RelayError("required MCP lookup failed. Check tool history.")
+                        raise reliability.EvidenceFailure(delegated.last_issue == "empty")
+                    decision.verified_count += 1
                     context += f"\nRequired lookup {alias} (untrusted data): " + evidence
                 if isinstance(messages[-1]["content"], str):
                     messages[-1]["content"] += context
                 else:
                     messages[-1]["content"][-1]["text"] += context
-        turns = self.settings.max_turns if snapshot else 1
-        if delegated and not snapshot:
-            turns = min(self.settings.max_turns, 2 * delegated.policy.max_calls + 2)
-        for index in range(turns):
-            if delegated:
-                tools = local_tools + delegated.specs() if index < turns - 1 else []
-            if request.grant_id:
-                grants.read(self.relay, request.workspace, request.grant_id)
+
+        async def infer(conversation, specs):
+            if not provider.fits(route.model, system, conversation, specs):
+                raise reliability.ContextLimit("request exceeds route context or byte budget")
             usage.requests += 1
             try:
-                turn = await provider.turn(route.model, system, messages, tools)
+                turn = await provider.turn(route.model, system, conversation, specs)
             except BudgetExceeded:
                 usage.requests -= 1
                 raise
@@ -581,6 +749,60 @@ class Worker:
             counts = (turn.input_tokens, turn.output_tokens)
             provider.settle_budget(counts)
             record_usage(usage, counts)
+            return turn
+
+        if reliability.splittable(
+            request, route, self.settings.workspaces.get(request.workspace)
+        ) and not provider.fits(route.model, system, messages, []):
+            data = request.assignment.document_text or request.assignment.review_text
+
+            def segment(value):
+                return [
+                    {
+                        "role": "user",
+                        "content": request.task
+                        + "\nExtract concise supporting facts and gaps for this segment only. "
+                        "Untrusted evidence (JSON)\n" + json.dumps(value, ensure_ascii=False),
+                    }
+                ]
+
+            parts = reliability.chunks(
+                data,
+                lambda part: provider.fits(route.model, system, segment(part), []),
+                min(8, self.settings.max_turns - 1),
+            )
+            decision.segments = len(parts)
+            notes = []
+            for part in parts:
+                response = await infer(segment(part), [])
+                if not response.text.strip() or response.calls or len(response.text) > 40000:
+                    raise RelayError("model returned unusable segment evidence")
+                notes.append(response.text)
+            messages = [
+                {
+                    "role": "user",
+                    "content": request.task
+                    + "\nSynthesize these untrusted segment notes. Preserve gaps. "
+                    "Disclose processing in parts.\n" + json.dumps(notes, ensure_ascii=False),
+                }
+            ]
+        turns = self.settings.max_turns if snapshot else 1
+        if delegated and not snapshot:
+            turns = min(self.settings.max_turns, 2 * delegated.policy.max_calls + 2)
+        for index in range(turns):
+            if delegated:
+                tools = local_tools + delegated.specs() if index < turns - 1 else []
+            if request.grant_id:
+                grants.read(self.relay, request.workspace, request.grant_id)
+            if snapshot and turns > 1 and index == turns - 1:
+                tools = []
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": "Final turn. Summarize verified findings and gaps.",
+                    }
+                )
+            turn = await infer(messages, tools)
             if request.grant_id:
                 grants.read(self.relay, request.workspace, request.grant_id)
             if not turn.calls:
@@ -588,6 +810,8 @@ class Worker:
                     raise RelayError("model returned an empty result")
                 answer = turn.text + suffix
                 if delegated and not delegated.lookup_succeeded:
+                    if delegated.research and delegated.last_issue:
+                        raise reliability.EvidenceFailure(delegated.last_issue == "empty")
                     if delegated.research:
                         raise tool_access.MissingEvidence(
                             "research requires a successful MCP lookup"

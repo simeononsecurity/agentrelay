@@ -11,6 +11,9 @@ base_url = "http://127.0.0.1:8080/v1"
 protocol = "openai"
 capacity = 2
 priority = 10
+# Optional. Allow dynamic per-call timeouts between the base and ceiling.
+# timeout_s = 60
+# adaptive_timeout_s = 240
 
 [endpoints.local.models."local-coder"]
 context_tokens = 65536
@@ -53,6 +56,9 @@ context_tokens = 32768
 # instructions = "Rank findings by impact and cite supporting evidence."
 #
 # [workspaces.general]
+# adaptive_min_samples = 5
+# Enable only for trusted local, unmetered routes. See docs/operators.md.
+# local_recovery = ["local"]
 # text_only = true
 # profiles = ["critic"]
 # session_turns = 4

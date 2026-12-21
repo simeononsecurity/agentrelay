@@ -14,6 +14,7 @@ from .domain import (
     JobId,
     JobRequest,
     JobSummary,
+    Orchestrator,
     ProtectedCheckResult,
     Purpose,
     RelayError,
@@ -76,6 +77,7 @@ class BatchItem(StrictModel):
 
 
 class BatchRequest(StrictModel):
+    orchestrator: Orchestrator | None = Field(default=None, exclude_if=lambda v: v is None)
     purpose: Purpose = "work"
     workspace: Name
     items: list[BatchItem] = Field(min_length=2, max_length=12)
@@ -209,6 +211,7 @@ class BatchService:
         jobs = [item.job_request(request.workspace) for item in request.items]
         for position, job in enumerate(jobs, 1):
             job.purpose = request.purpose
+            job.orchestrator = request.orchestrator
             try:
                 if not self.relay.routes(job):
                     raise RelayError(

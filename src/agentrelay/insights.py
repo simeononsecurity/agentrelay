@@ -1,0 +1,283 @@
+"""Aggregate operator diagnostics. Query only fixed labels, counts and timings."""
+
+import math
+from collections import Counter, defaultdict
+from typing import get_args
+
+from .admission import gpu_admission
+from .domain import FailureKind, Orchestrator, RouteReason, TaskClass
+
+SCOPE = """
+WITH facts AS (
+    SELECT workspace,endpoint,model,status,routing,
+        CAST(FLOOR((submitted_at-?)/?) AS INTEGER) AS bucket,
+        CASE WHEN json_extract(request, '$.evaluation') IS NOT NULL
+              OR json_extract(request, '$.purpose')='test' THEN 'test'
+             WHEN json_extract(request, '$.purpose')='work' THEN 'work'
+             ELSE 'unknown' END AS purpose,
+        json_extract(request, '$.orchestrator') AS caller,
+        CASE WHEN status <> 'failed' THEN NULL
+             WHEN error IN ('endpoint request timed out','endpoint request failed or timed out')
+               OR failure_kind='timeout' THEN 'timeout'
+             WHEN substr(error,1,26)='endpoint returned HTTP 502' THEN 'http_502'
+             WHEN substr(error,1,26)='endpoint returned HTTP 503' THEN 'http_503'
+             WHEN substr(error,1,16)='endpoint stopped' THEN 'model'
+             WHEN substr(error,1,19)='request byte budget' THEN 'context'
+             WHEN lower(substr(error,1,26))='required mcp lookup failed' AND EXISTS (
+                 SELECT 1 FROM remote_audit a WHERE a.target=j.id
+                  AND a.client_id='worker' AND a.issue='empty'
+             ) THEN 'empty_evidence'
+             ELSE COALESCE(failure_kind,'unknown') END AS cause,
+        CASE WHEN json_extract(request, '$.endpoint') IS NOT NULL
+               OR json_extract(request, '$.model') IS NOT NULL THEN 1 ELSE 0 END AS pinned
+    FROM jobs j WHERE submitted_at BETWEEN ? AND ? AND mode<>'combine'
+), selected AS (
+    SELECT * FROM facts WHERE (?='all' OR purpose=?) AND (?='' OR workspace=?)
+)
+"""
+
+BREAKDOWN = (
+    SCOPE
+    + """
+SELECT workspace,endpoint,model,status,cause,caller,bucket,pinned,
+    json_extract(routing, '$.task_class'), json_extract(routing, '$.reason'),
+    json_extract(routing, '$.pin_assessment'),json_extract(routing, '$.retry.cause'),
+    json_extract(routing, '$.retry.endpoint'),json_extract(routing, '$.retry.model'),
+    CASE WHEN json_extract(routing, '$.retry_started_at') IS NULL THEN 0 ELSE 1 END,
+    CAST(json_extract(routing, '$.required_count') AS INTEGER),
+    CAST(json_extract(routing, '$.verified_count') AS INTEGER),
+    COUNT(*)
+FROM selected
+GROUP BY 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17
+"""
+)
+
+LATENCY = (
+    SCOPE
+    + """
+, timings AS (
+    SELECT workspace,endpoint,model,json_extract(routing, '$.latency_ms') AS times
+    FROM selected WHERE status IN ('failed','succeeded')
+    UNION ALL
+    SELECT workspace,json_extract(routing, '$.retry.endpoint'),
+        json_extract(routing, '$.retry.model'),
+        '[' || CAST(json_extract(routing, '$.retry.latency_ms') AS TEXT) || ']'
+    FROM selected WHERE json_extract(routing, '$.retry.latency_ms') IS NOT NULL
+        AND status IN ('failed','succeeded')
+)
+SELECT workspace,endpoint,model,CAST(CAST(value AS TEXT) AS INTEGER),COUNT(*)
+FROM timings CROSS JOIN json_each(times)
+GROUP BY 1,2,3,4
+"""
+)
+
+
+def percentile(histogram, percent):
+    rank = math.ceil(sum(histogram.values()) * percent / 100)
+    for value, count in sorted(histogram.items()):
+        rank -= count
+        if rank <= 0:
+            return value
+
+
+def breakdown(conn, args, spaces, series, total):
+    causes = defaultdict(Counter)
+    routes = defaultdict(Counter)
+    callers = defaultdict(Counter)
+    tasks = defaultdict(Counter)
+    retries = defaultdict(Counter)
+    reliability = defaultdict(Counter)
+    for row in conn.execute(BREAKDOWN, args):
+        (
+            w,
+            e,
+            m,
+            status,
+            cause,
+            caller,
+            slot,
+            pinned,
+            task,
+            reason,
+            assessment,
+            retry,
+            source,
+            model,
+            retry_started,
+            required,
+            verified,
+            n,
+        ) = row
+        if w not in spaces or status not in ("failed", "succeeded"):
+            continue
+        task = task if task in get_args(TaskClass) else "unknown"
+        reason = reason if reason in get_args(RouteReason) else "unknown"
+        if cause and cause not in (*get_args(FailureKind), "http_502", "http_503"):
+            cause = "unknown"
+        ok = status == "succeeded"
+        summary = Counter(
+            jobs=n,
+            pinned=n * pinned,
+            first=n * int(ok and not retry),
+            recovered=n * int(ok and bool(retry)),
+            retried=n * int(bool(retry_started)),
+            timeouts=n * int(cause == "timeout" or retry == "timeout"),
+            aligned=n * int(assessment == "aligned"),
+            different=n * int(assessment == "different"),
+        )
+        summary[status] = n
+        if required:
+            summary["mandatory"] = n
+            summary["enforced"] = n * int(not ok or verified == required)
+            summary["evidenced"] = n * int(verified == required)
+        if cause:
+            causes[cause, w, e, m, task][min(slot, len(series) - 1)] += n
+        if retry:
+            if retry_started:
+                retries[source, model, retry, e, m].update(summary)
+            reliability[source, model]["failed"] += n
+        if (
+            e
+            and (not retry or retry_started)
+            and (ok or cause in ("provider", "model", "timeout", "http_502", "http_503"))
+        ):
+            reliability[e, m][status] += n
+        callers[caller if caller in get_args(Orchestrator) else "unclassified"].update(summary)
+        tasks[task].update(summary)
+        routes[reason].update(summary)
+        for key in summary.keys() - {"jobs", "succeeded", "failed"}:
+            total[key] += summary[key]
+            spaces[w][key] += summary[key]
+        series[min(slot, len(series) - 1)]["recovered"] += summary["recovered"]
+    latency = defaultdict(Counter)
+    for w, e, m, ms, n in conn.execute(LATENCY, args):
+        if w in spaces:
+            latency[e, m][ms] += n
+    return dict(
+        failures=[
+            dict(
+                cause=c,
+                workspace=w,
+                endpoint=e,
+                model=m,
+                task=t,
+                count=sum(v.values()),
+                trend=[v[i] for i in range(len(series))],
+            )
+            for (c, w, e, m, t), v in causes.items()
+        ],
+        routing=[dict(name=k, **v) for k, v in routes.items()],
+        tasks=[dict(name=k, **v) for k, v in tasks.items()],
+        callers=[dict(name=k, **v) for k, v in callers.items()],
+        retries=[
+            dict(source=s, source_model=sm, cause=c, endpoint=e, model=m, **v)
+            for (s, sm, c, e, m), v in retries.items()
+        ],
+        inference=[
+            dict(
+                endpoint=e,
+                model=m,
+                samples=sum(latency[e, m].values()),
+                **reliability[e, m],
+                **{f"p{p}": percentile(latency[e, m], p) for p in (50, 95, 99)},
+            )
+            for e, m in sorted(set(latency) | set(reliability))
+        ],
+    )
+
+
+def capacity(conn, settings, spaces, end):
+    active = Counter()
+    queued = Counter()
+    running = Counter()
+    for w, e, status, n in conn.execute(
+        "SELECT workspace,endpoint,status,COUNT(*) FROM jobs "
+        "WHERE status IN ('running','queued') GROUP BY 1,2,3"
+    ):
+        if status == "running":
+            active[e] += n
+            running[w] += n
+        else:
+            queued[w] += n
+    recent = {
+        (w, e, m): (status, round(end - finished))
+        for w, e, m, status, finished in conn.execute(
+            """
+            WITH ranked AS (
+                SELECT workspace,endpoint,model,status,finished_at,
+                       ROW_NUMBER() OVER (PARTITION BY workspace,endpoint,model
+                                          ORDER BY finished_at DESC,id DESC) AS position
+                FROM jobs WHERE finished_at BETWEEN ? AND ?
+                  AND json_extract(request, '$.purpose')='work'
+                  AND json_extract(request, '$.evaluation') IS NULL
+                  AND CAST(json_extract(usage, '$.requests') AS INTEGER)>0
+                  AND (status='succeeded' OR (status='failed' AND
+                         failure_kind IN ('provider','timeout','model')))
+            )
+            SELECT workspace,endpoint,model,status,finished_at FROM ranked WHERE position=1
+        """,
+            (end - 3600, end),
+        )
+    }
+    runtimes = {
+        (e, m): float(t)
+        for e, m, t in conn.execute(
+            """
+        SELECT endpoint,model,AVG(finished_at-started_at) FROM jobs
+        WHERE status='succeeded' AND finished_at BETWEEN ? AND ?
+          AND json_extract(request, '$.purpose')='work'
+          AND json_extract(request, '$.evaluation') IS NULL
+          AND started_at IS NOT NULL GROUP BY 1,2 HAVING COUNT(*)>=5
+        """,
+            (end - 30 * 86400, end),
+        )
+    }
+    result = []
+    for e, cfg in settings.endpoints.items():
+        granted = [w for w in spaces if e in settings.workspaces[w].endpoints]
+        if not granted:
+            continue
+        state = gpu_admission(cfg.gpu_admission)
+        free = min(cfg.capacity - active[e], settings.max_active - sum(active.values()))
+        if cfg.pool:
+            free = min(
+                free,
+                settings.pools[cfg.pool].capacity
+                - sum(
+                    active[name]
+                    for name, other in settings.endpoints.items()
+                    if other.pool == cfg.pool
+                ),
+            )
+        for model in cfg.models:
+            for w in granted:
+                limit = settings.workspaces[w].budget.max_concurrent or settings.max_active
+                idle = max(0, min(free, limit - running[w]))
+                run = runtimes.get((e, model))
+                slots = min(
+                    cfg.capacity,
+                    limit,
+                    settings.max_active,
+                    settings.pools[cfg.pool].capacity if cfg.pool else cfg.capacity,
+                )
+                wait = (
+                    None
+                    if run is None or state == "busy"
+                    else round(run * math.ceil(max(0, queued[w] + 1 - idle) / slots), 1)
+                )
+                outcome, age = recent.get((w, e, model), ("unknown", None))
+                result.append(
+                    dict(
+                        workspace=w,
+                        latest=outcome,
+                        age_s=age,
+                        endpoint=e,
+                        model=model,
+                        selection=cfg.selection,
+                        available=idle if state != "busy" else 0,
+                        admission=state,
+                        queued=queued[w],
+                        wait=wait,
+                    )
+                )
+    return result

@@ -64,9 +64,12 @@ class GpuAdmission(StrictModel):
     directory: str = Field(min_length=1, max_length=512)
     gpu_ids: list[Annotated[int, Field(ge=0, le=1023)]] = Field(min_length=1, max_length=32)
     runtime_id: Name
+    capacity_file: str | None = Field(default=None, max_length=512)
 
     @model_validator(mode="after")
     def check_lease_policy(self) -> "GpuAdmission":
+        if self.capacity_file is not None and not Path(self.capacity_file).is_absolute():
+            raise ValueError("use an absolute capacity file")
         if not Path(self.directory).is_absolute() or len(set(self.gpu_ids)) != len(self.gpu_ids):
             raise ValueError("use an absolute lease directory and unique GPU IDs")
         return self
@@ -83,6 +86,7 @@ class Endpoint(StrictModel):
     pool: Name | None = None
     priority: int = Field(default=100, ge=0, le=1000)
     selection: SelectionMode = "auto"
+    adaptive_timeout_s: float | None = Field(default=None, gt=0, le=600)
     timeout_s: float = Field(default=60, gt=0, le=600)
     max_output_tokens: int = Field(default=2048, ge=128, le=32768)
     max_request_bytes: int = Field(default=100_000, ge=8192, le=1_000_000)
@@ -92,6 +96,8 @@ class Endpoint(StrictModel):
 
     @model_validator(mode="after")
     def check_url(self) -> "Endpoint":
+        if self.adaptive_timeout_s is not None and self.adaptive_timeout_s < self.timeout_s:
+            raise ValueError("adaptive timeout ceiling must cover timeout_s")
         if self.unix_socket and (
             not Path(self.unix_socket).is_absolute()
             or self.base_url != "http://localhost/v1"
@@ -301,7 +307,8 @@ class ProviderBackoff(StrictModel):
 
 
 class Workspace(StrictModel):
-    adaptive_min_samples: int | None = Field(default=None, ge=3, le=100)
+    adaptive_min_samples: int = Field(default=5, ge=3, le=100)
+    local_recovery: list[Name] = Field(default_factory=list, max_length=32)
     mcp: MCPPolicy | None = None
     embedding_endpoint: Name | None = None
     provider_backoff: ProviderBackoff | None = None
@@ -542,6 +549,18 @@ class Settings(StrictModel):
                 raise ValueError(
                     f"workspace {name} has unknown endpoints: {', '.join(sorted(missing))}"
                 )
+            for target in workspace.local_recovery:
+                if (
+                    target not in workspace.endpoints
+                    or self.endpoints[target].selection != "auto"
+                    or any(
+                        model.input_micros_per_million or model.output_micros_per_million
+                        for model in self.endpoints[target].models.values()
+                    )
+                ):
+                    raise ValueError(
+                        "local recovery requires granted automatic, unmetered endpoints"
+                    )
             policy = workspace.provider_backoff
             if workspace.embedding_endpoint:
                 if workspace.embedding_endpoint not in workspace.endpoints:
@@ -620,6 +639,10 @@ class Settings(StrictModel):
         if policy["sandbox"] is None:
             del policy["sandbox"]
         for endpoint in policy["endpoints"].values():
+            if endpoint["adaptive_timeout_s"] is None:
+                del endpoint["adaptive_timeout_s"]
+            if endpoint["gpu_admission"] and endpoint["gpu_admission"]["capacity_file"] is None:
+                del endpoint["gpu_admission"]["capacity_file"]
             if endpoint["unix_socket"] is None:
                 del endpoint["unix_socket"]
             if endpoint["gpu_admission"] is None:
@@ -640,11 +663,14 @@ class Settings(StrictModel):
                     if model[field] is None:
                         del model[field]
         for workspace in policy["workspaces"].values():
+            if workspace["adaptive_min_samples"] == 5:
+                del workspace["adaptive_min_samples"]
+            if not workspace["local_recovery"]:
+                del workspace["local_recovery"]
             for key in (
                 "profiles",
                 "session_turns",
                 "provider_backoff",
-                "adaptive_min_samples",
                 "research_sources",
                 "allow_pdf",
                 "allow_images",

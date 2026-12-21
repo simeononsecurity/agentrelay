@@ -7,9 +7,21 @@ from .config import ModelId, ModelPricing, Name, Overflow, SelectionMode, Source
 Mode = Literal["inspect", "propose", "complete", "combine"]
 Runner = Literal["builtin", "opencode"]
 Purpose = Literal["work", "test"]
+Orchestrator = Literal["codex", "opencode", "hermes", "other"]
 TaskClass = Literal["coding", "reasoning", "research", "tools", "vision", "embeddings"]
 FailureKind = Literal[
-    "provider", "verification", "timeout", "sandbox", "worker", "policy", "budget", "conflict"
+    "empty_evidence",
+    "tool",
+    "model",
+    "context",
+    "provider",
+    "verification",
+    "timeout",
+    "sandbox",
+    "worker",
+    "policy",
+    "budget",
+    "conflict",
 ]
 Comparison = Literal["passed_both", "regression", "fails_on_both", "fixed", "inconclusive"]
 RouteState = Literal[
@@ -27,6 +39,9 @@ RouteReason = Literal[
     "gpu_contention",
     "task_success",
     "estimated_runtime",
+    "retry",
+    "context_fit",
+    "recovery_probe",
 ]
 Status = Literal["queued", "running", "succeeded", "failed", "cancelled", "interrupted"]
 JobId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
@@ -77,6 +92,7 @@ class Assignment(StrictModel):
 
 
 class JobRequest(StrictModel):
+    orchestrator: Orchestrator | None = Field(default=None, exclude_if=lambda v: v is None)
     assignment: Assignment | None = Field(default=None, exclude_if=lambda v: v is None)
     grant_id: JobId | None = Field(default=None, exclude_if=lambda v: v is None)
     task: Task
@@ -205,7 +221,25 @@ class EvidenceSample(BaseModel):
         return self.passed / self.samples if self.samples else None
 
 
+class Retry(BaseModel):
+    endpoint: Name
+    model: ModelId
+    reason: RouteReason
+    cause: Literal["http_502", "http_503", "timeout"]
+    failed_at: float
+    latency_ms: int | None = None
+
+
 class RouteDecision(BaseModel):
+    retry: Retry | None = None
+    retry_started_at: float | None = None
+    estimated_input_tokens: int | None = None
+    timeout_s: float | None = None
+    latency_ms: list[int] = Field(default_factory=list)
+    segments: int = 0
+    required_count: int = 0
+    verified_count: int = 0
+    pin_assessment: Literal["aligned", "different", "restricted"] | None = None
     task_class: TaskClass | None = None
     expected_run_s: float | None = None
     pricing: ModelPricing | None = None
@@ -314,6 +348,7 @@ class ModelHealth(BaseModel):
         "capacity",
         "missing_credential",
         "insufficient_evidence",
+        "recovering",
     ] = "unknown"
 
 

@@ -40,6 +40,7 @@
   <p id="error" role="alert" hidden></p>
   <div id="view" hidden>
     <section class="summary panel" id="summary" aria-label="Key metrics"></section>
+    <section class="targets" id="targets" aria-label="Reliability targets"></section>
     <div class="charts">
       <section class="panel activity">
         <div class="title"><h2>Job activity</h2><span class="key"><b></b>Successful<b></b>Failed</span></div>
@@ -51,13 +52,16 @@
       </section>
     </div>
     <section class="panel details">
-      <nav aria-label="Breakdown"><button aria-pressed="true">Workspaces</button><button>Models</button><button>Errors</button><button>MCP health</button><button>Live queue</button></nav>
+      <nav aria-label="Breakdown"><button aria-pressed="true">Workspaces</button><button>Models</button><button>Errors</button><button>MCP health</button><button>Live queue</button><button>Reliability</button><button>Capacity</button><button>Routing</button><button>Retries</button><button>Clients</button><button>Tasks</button></nav>
       <div id="table" tabindex="0" role="region" aria-label="Breakdown table"></div>
     </section>
     <section class="accounting" id="accounting" aria-label="Work and costs"></section>
     <details><summary>How metrics work</summary>
       <p>Jobs count by submission time in rolling UTC intervals. Success rate uses successful and failed jobs only. Cancelled and interrupted jobs remain in totals. Activity shows outcomes for each interval. Running and queued counts use the selected filters. Model usage counts assigned jobs.</p>
       <p>Delegation rate divides work jobs by work jobs plus reported skips. Tests include evaluations. MCP health uses observed calls during the window. An idle tool has no health signal. Times are averages. Cost and savings estimates use recorded rates and token counts. Savings compare reference cost with estimated spend for matched jobs only.</p>
+      <p>First attempt excludes recovered successes from wins. Timeouts count jobs with at least one timeout. Reliability counts final successes and model or provider failures, including failed first attempts. Latency percentiles use recorded inference requests, including errors. Empty evidence and policy blocks still fail the job.</p>
+      <p>Clients use optional, self-reported orchestrator labels. Missing labels appear as unclassified. Aligned pins match the scheduler at claim time and serve as a proxy for redundant pins. Different pins override the suggestion. Intent is unknown. Mandatory evidence counts successful verification or a blocked completion. Older jobs lack some measurements.</p>
+      <p>Capacity shows current slots across all jobs and local lease signals, independent of filters. Estimates use 30 days of successful work, at least five samples, and assume queued workspace jobs share the selected route. Credentials and upstream availability require a worker check.</p>
     </details>
   </div>
   <noscript>Enable JavaScript to display local metrics.</noscript>

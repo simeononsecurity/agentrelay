@@ -191,7 +191,7 @@ pause_s = 3600
 
 The worker compares each caller's latest provider outcomes for the same workspace, endpoint and model. Both work and tests supply availability evidence. Only transport failures, timeouts, HTTP 408, 429 and server errors count toward consecutive failures. Other provider errors break the streak. Sandbox and budget failures supply no provider evidence.
 
-After three consecutive failures in the example window, the worker favors an available listed alternative with three consecutive successes. Existing priority and load rules order the alternatives. Check `routing.reason` for `provider_backoff`. The usual order applies if no qualified alternative exists, the pause expires or the original route succeeds. Pins and linked turns stay fixed. Failed requests never replay automatically. Keep fallback endpoints within the same data and billing permissions.
+After three consecutive transient failures in the example window, the worker pauses automatic selection of the failing route. An available listed alternative with three consecutive successes receives preference. Eligible work probes recovery after the pause. Pins and linked turns stay fixed. [Local recovery](operators.md#local-recovery) requires a separate opt-in. Keep fallback endpoints within the same data and billing permissions.
 
 ## Temporary repository access
 

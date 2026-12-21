@@ -539,7 +539,8 @@ class Store:
     def pending(self) -> list[sqlite3.Row]:
         with self.connect() as conn:
             return conn.execute(
-                "SELECT id, request, fingerprint, commit_sha, submitted_at, owner "
+                "SELECT id, request, fingerprint, commit_sha, submitted_at, owner, "
+                "routing, started_at "
                 "FROM jobs WHERE status = 'queued' "
                 "ORDER BY submitted_at, id"
             ).fetchall()
@@ -568,6 +569,7 @@ class Store:
         workspace_limit: int | None = None,
         saturated: list[tuple[tuple[str, ...], int]] | None = None,
         min_queue_age: int = 0,
+        prior_routing: str | None = None,
     ) -> bool:
         with self.connect() as conn:
             if self.distributed or saturated:
@@ -606,10 +608,14 @@ class Store:
                     ):
                         return False
             now = self.database_now(conn)
+            if routing and routing.retry:
+                routing.retry_started_at = now
             change = conn.execute(
-                "UPDATE jobs SET status = 'running', endpoint = ?, model = ?, started_at = ?, "
+                "UPDATE jobs SET status = 'running', endpoint = ?, model = ?, "
+                "started_at = COALESCE(started_at, ?), "
                 "routing = ?, lease_token = ?, lease_expires = ? "
-                "WHERE id = ? AND status = 'queued' AND (? = 0 OR submitted_at <= ?)",
+                "WHERE id = ? AND status = 'queued' AND (? = 0 OR submitted_at <= ?) "
+                "AND routing IS NOT DISTINCT FROM ?",
                 (
                     endpoint,
                     model,
@@ -620,6 +626,7 @@ class Store:
                     job_id,
                     min_queue_age,
                     now - min_queue_age,
+                    prior_routing,
                 ),
             )
             if self.distributed or saturated:
@@ -665,14 +672,38 @@ class Store:
                 (now, *args),
             )
 
-    def reject(self, job_id: str, message: str) -> None:
+    def reject(self, job_id: str, message: str, *, kind: FailureKind = "policy") -> None:
         with self.connect() as conn:
             conn.execute(
                 "UPDATE jobs SET status = 'failed', error = ?, finished_at = ?, "
-                "failure_kind = 'policy' "
+                "failure_kind = ? "
                 "WHERE id = ? AND status = 'queued'",
-                (message, time.time(), job_id),
+                (message, time.time(), kind, job_id),
             )
+
+    def retry(self, job_id: str, worker_id: str, routing: RouteDecision, usage: Usage) -> bool:
+        # Keep the original deadline, owner, request digest and immutable snapshot.
+        with self.connect() as conn:
+            guard = (
+                " AND lease_token=? AND lease_expires > EXTRACT(EPOCH FROM clock_timestamp())"
+                if self.distributed
+                else ""
+            )
+            routing.retry.failed_at = self.database_now(conn)
+            routing.latency_ms = []
+            changed = conn.execute(
+                "UPDATE jobs SET status='queued',routing=?,usage=?,lease_token=NULL,"
+                "lease_expires=NULL "
+                "WHERE id=? AND status='running' AND cancel_requested=0 "
+                "AND json_extract(routing, '$.retry.endpoint') IS NULL" + guard,
+                (
+                    routing.model_dump_json(),
+                    usage.model_dump_json(),
+                    job_id,
+                    *((worker_id,) if self.distributed else ()),
+                ),
+            )
+            return changed.rowcount == 1
 
     def finish(
         self,
@@ -680,6 +711,7 @@ class Store:
         status: Status,
         usage: Usage,
         *,
+        routing: RouteDecision | None = None,
         result: str | None = None,
         error: str | None = None,
         patch: str | None = None,
@@ -700,7 +732,7 @@ class Store:
             lease = (worker_id,) if self.distributed else ()
             conn.execute(
                 """
-                UPDATE jobs SET finished_at = ?, usage = ?,
+                UPDATE jobs SET finished_at = ?, usage = ?, routing=COALESCE(?,routing),
                     status = CASE WHEN cancel_requested <> 0 THEN 'cancelled' ELSE ? END,
                     result = CASE WHEN cancel_requested <> 0 THEN NULL ELSE ? END,
                     error = CASE WHEN cancel_requested <> 0 THEN NULL ELSE ? END,
@@ -717,6 +749,7 @@ class Store:
                 (
                     now,
                     usage.model_dump_json(),
+                    routing.model_dump_json() if routing else None,
                     status,
                     result,
                     error,

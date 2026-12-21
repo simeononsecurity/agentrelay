@@ -11,6 +11,7 @@ Delegate coding, research, analysis and review across AI endpoints through MCP. 
 | Goal | Start here |
 | --- | --- |
 | See usage, failures and model performance | [Optional read-only dashboard](docs/operators.md#activity-dashboard) |
+| Diagnose failed jobs and tune retries | [Reliability targets](docs/operators.md#reliability-targets) · [Local recovery](docs/operators.md#local-recovery) |
 | Plan a delegation or refresh a snapshot | [Recommendations and adaptive routing](docs/operators.md#recommendations) · [Local snapshot sync](docs/operators.md#snapshot-sync) |
 | Review code and verify patches | [Sandboxed OpenCode](docs/opencode.md) · [Parallel jobs and protected checks](docs/batches-and-scorecards.md) |
 | Delegate a task without a repository | [Agent profiles](docs/profiles.md) · [Sessions](docs/profiles.md#continue-a-session) · [Temporary checkout access](docs/profiles.md#temporary-repository-access) |

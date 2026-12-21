@@ -28,6 +28,7 @@ from .domain import (
     JobProgress,
     JobRequest,
     JobsPage,
+    Orchestrator,
     Patch,
     ProbeInfo,
     Purpose,
@@ -94,7 +95,8 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
             "assignment.mcp.inputs and optional tools. Only send approved lookup values. "
             "For embeddings or ranking check list_agent_profiles for create_embeddings, "
             "semantic_search and find_similar_jobs. All three return job IDs. "
-            "Use purpose=test for validation. Report a skipped delegation with "
+            "Set orchestrator to your client type when available. Use purpose=test for "
+            "validation. Report a skipped delegation with "
             "record_delegation_skip and a reason code only. "
             "Use submit_job_batch for independent jobs on one Git commit. "
             "Use get_job_patch to review a proposal and its checks. "
@@ -319,6 +321,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         items: Annotated[list[BatchItem], Field(min_length=2, max_length=12)],
         request_id: RequestId | None = None,
         purpose: Purpose = "work",
+        orchestrator: Orchestrator | None = None,
     ) -> BatchReport:
         """Queue independent jobs against one pinned commit. Each item may select its own route."""
         client = authorize("submit_job_batch", workspace=workspace, scoped=True, right="submit")
@@ -327,6 +330,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
                 workspace=workspace,
                 items=items,
                 purpose=purpose_for(request_id, purpose),
+                orchestrator=orchestrator,
                 request_id=scoped_key(client, workspace, request_id),
             ),
             owner=client.owner if client else None,
@@ -377,6 +381,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         runner: Runner = "builtin",
         grant_id: JobId | None = None,
         purpose: Purpose = "work",
+        orchestrator: Orchestrator | None = None,
         assignment: Assignment | None = None,
     ) -> JobDetail:
         """Inspect or propose a patch. Temporary workspaces require grant_id and inspect mode.
@@ -394,6 +399,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
                 grant_id=grant_id,
                 assignment=assignment,
                 purpose=purpose_for(request_id, purpose),
+                orchestrator=orchestrator,
                 endpoint=endpoint,
                 model=model,
                 request_id=scoped_key(client, workspace, request_id),
@@ -459,6 +465,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         endpoint: Name | None = None,
         model: ModelId | None = None,
         purpose: Purpose = "work",
+        orchestrator: Orchestrator | None = None,
     ) -> JobDetail:
         """Run a profile with assignment.mcp. List tools first. Use only approved inputs.
 
@@ -468,7 +475,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         if assignment.mcp is None:
             raise RelayError("supply assignment.mcp for a tool-enabled job")
         return await submit_profile_job(
-            workspace, task, assignment, request_id, endpoint, model, purpose
+            workspace, task, assignment, request_id, endpoint, model, purpose, orchestrator
         )
 
     @register("submit_profile_job", QUEUE_JOB)
@@ -480,6 +487,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         endpoint: Name | None = None,
         model: ModelId | None = None,
         purpose: Purpose = "work",
+        orchestrator: Orchestrator | None = None,
     ) -> JobDetail:
         """Run a listed profile. Supply assignment.profile and the role's input.
 
@@ -499,6 +507,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
                 workspace=workspace,
                 assignment=assignment,
                 purpose=purpose_for(request_id, purpose),
+                orchestrator=orchestrator,
                 endpoint=endpoint,
                 model=model,
                 request_id=scoped_key(client, workspace, request_id),
@@ -506,7 +515,9 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
             owner=owner_for(client, workspace),
         )
 
-    async def submit_vectors(action, workspace, task, texts, top_k, request_id, purpose):
+    async def submit_vectors(
+        action, workspace, task, texts, top_k, request_id, purpose, orchestrator
+    ):
         client = authorize(action, workspace=workspace, scoped=True, right="submit")
         if not any(
             p.name == action and p.role == action
@@ -520,6 +531,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
                 workspace=workspace,
                 assignment=Assignment(profile=action, texts=texts, top_k=top_k),
                 purpose=purpose_for(request_id, purpose),
+                orchestrator=orchestrator,
                 request_id=scoped_key(client, workspace, request_id),
             ),
             owner=owner_for(client, workspace),
@@ -531,6 +543,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         texts: EmbeddingTexts,
         request_id: RequestId | None = None,
         purpose: Purpose = "work",
+        orchestrator: Orchestrator | None = None,
     ) -> JobDetail:
         """Queue 1-8 texts for embedding. Read ordered vectors in get_job_status result JSON.
 
@@ -538,7 +551,14 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         when only rankings are needed. Inputs and results follow workspace retention.
         """
         return await submit_vectors(
-            "create_embeddings", workspace, texts[0], texts[1:] or None, None, request_id, purpose
+            "create_embeddings",
+            workspace,
+            texts[0],
+            texts[1:] or None,
+            None,
+            request_id,
+            purpose,
+            orchestrator,
         )
 
     @register("semantic_search", QUEUE_JOB)
@@ -549,10 +569,11 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         top_k: TopK = 3,
         request_id: RequestId | None = None,
         purpose: Purpose = "work",
+        orchestrator: Orchestrator | None = None,
     ) -> JobDetail:
         """Rank supplied texts by cosine. Read zero-based indexes and scores via get_job_status."""
         return await submit_vectors(
-            "semantic_search", workspace, query, texts, top_k, request_id, purpose
+            "semantic_search", workspace, query, texts, top_k, request_id, purpose, orchestrator
         )
 
     @register("find_similar_jobs", QUEUE_JOB)
@@ -562,13 +583,14 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         top_k: TopK = 3,
         request_id: RequestId | None = None,
         purpose: Purpose = "work",
+        orchestrator: Orchestrator | None = None,
     ) -> JobDetail:
         """Rank up to eight of your recent successful plain-text tasks for the same purpose.
 
         Sends task prefixes to the configured embedder. Read IDs and scores via get_job_status.
         """
         return await submit_vectors(
-            "find_similar_jobs", workspace, query, None, top_k, request_id, purpose
+            "find_similar_jobs", workspace, query, None, top_k, request_id, purpose, orchestrator
         )
 
     @register("submit_text_completion", QUEUE_JOB)
@@ -579,6 +601,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         request_id: RequestId | None = None,
         workspace: Name | None = None,
         purpose: Purpose = "work",
+        orchestrator: Orchestrator | None = None,
     ) -> JobDetail:
         """Delegate sanitized reasoning or source review with no files, shell, network or tools.
 
@@ -607,6 +630,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
                 mode="complete",
                 workspace=workspace,
                 purpose=purpose_for(request_id, purpose),
+                orchestrator=orchestrator,
                 endpoint=endpoint,
                 model=model,
                 request_id=scoped_key(client, workspace, request_id) if workspace else request_id,

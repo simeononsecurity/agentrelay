@@ -250,6 +250,12 @@ def test_empty_lookup_stops_research_before_inference(relay, monkeypatch):
         res = await execute(relay, await relay.submit(req), lambda _: pytest.fail("inference"))
         assert res.status == "failed" and not res.result and res.usage.requests == 0
         assert tool_access.history(relay.store, res.id)[0].issue == "empty"
+        assert res.failure_kind == "empty_evidence"
+        assert not performance(relay.store, "general", None, "tools")
+        report = dashboard.snapshot(relay.settings, None)
+        assert not report["inference"]
+        assert report["total"]["enforced"] == 1
+        assert report["total"]["evidenced"] == 0
         tools = dashboard.snapshot(relay.settings, None)["tools"]
         assert next(t for t in tools if t["tool"] == "read_docs")["issues"] == {"empty": 1}
 

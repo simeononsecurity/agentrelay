@@ -377,6 +377,7 @@ class JobTools:
         self.remaining = self.policy.max_calls
         self.seconds = self.policy.max_seconds
         self.lookup_succeeded = False
+        self.last_issue = None
         self.research = settings.profiles[request.assignment.profile].role == "researcher"
 
     def specs(self) -> list[dict]:
@@ -450,7 +451,7 @@ class JobTools:
                 raise asyncio.CancelledError
             async with asyncio.timeout(min(server.timeout_s, self.seconds)):
                 text = await remote_call(server, tool, self.req.inputs, self.policy.result_chars)
-            if (self.research or name in (self.req.required or ())) and empty_evidence(text):
+            if empty_evidence(text):
                 raise LookupFailure("empty")
             outcome = "succeeded"
             self.lookup_succeeded = True
@@ -462,4 +463,5 @@ class JobTools:
         finally:
             elapsed = time.monotonic() - started
             self.seconds -= elapsed
+            self.last_issue = issue
             self.event(name, outcome, round(elapsed * 1000), issue)

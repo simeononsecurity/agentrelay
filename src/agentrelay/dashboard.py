@@ -13,7 +13,7 @@ from urllib.parse import parse_qs
 import uvicorn
 from starlette.responses import JSONResponse, Response
 
-from . import __version__, tool_access
+from . import __version__, insights, tool_access
 from .config import TokenRates
 from .domain import FailureKind, RelayError, Status
 from .postgres import Postgres
@@ -157,6 +157,9 @@ def snapshot(settings, postgres, days=7, purpose="all", workspace="", *, now=Non
             series[min(index, len(series) - 1)].update(counts)
             if endpoint and model:
                 models.setdefault((endpoint, model), Counter()).update(counts)
+        args = (start, step, start, end, purpose, purpose, workspace, workspace)
+        diagnostics = insights.breakdown(conn, args, spaces, series, total)
+        diagnostics["capacity"] = insights.capacity(conn, settings, spaces, end)
         for name, counts in spaces.items():
             if purpose in ("all", "work"):
                 counts["skips"] = conn.execute(
@@ -179,6 +182,7 @@ def snapshot(settings, postgres, days=7, purpose="all", workspace="", *, now=Non
                     for t in tool_access.summarize_health(aliases, rows)
                 )
     return dict(
+        **diagnostics,
         version=__version__,
         at=end,
         step=step,

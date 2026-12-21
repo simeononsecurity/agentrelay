@@ -53,7 +53,23 @@ function overview(m) {
     box.append(title,el("strong",value),el("small",detail));
     return box;
   }));
+  const done=m.succeeded+m.failed;
+  const targets=[
+    ["First attempt",m.first,done,95],
+    ["Eventual",m.succeeded,done,99],
+    ["Timeouts",m.timeouts,done,-2],
+    ["Aligned pins",m.aligned,(m.aligned||0)+(m.different||0)+Math.max(0,done-(m.pinned||0)),-10],
+    ["Evidence enforced",m.enforced,m.mandatory,100]
+  ];
+  $("targets").replaceChildren(...targets.map(([label,n,d,goal])=>{
+    const value=100*(n||0)/d, passed=goal<0?value< -goal:value>=goal;
+    const item=el("div"), indicator=el("strong",pct(n||0,d),!d?"":passed?"pass":"miss");
+    item.title=fmt(n)+" of "+fmt(d);
+    item.append(el("small",label),indicator,el("small",(goal<0?"< ":"≥ ")+Math.abs(goal)+"%"));
+    return item;
+  }));
   const breakdown = [
+    ["Recovered jobs",fmt(m.recovered)],["Evidence retrieved",pct(m.evidenced||0,m.mandatory)],
     ["Delegation rate",pct(m.work||0,(m.work||0)+(m.skips||0))],
     ["Reported skips",fmt(m.skips)],["Unclassified jobs",fmt(m.unknown)],
     ["Tokens reported",m.tokens || m.known ? fmt(m.tokens) : "N/A"],
@@ -121,6 +137,18 @@ function bars() {
   if (!models.length) $("bars").append(el("p","No assigned models.","empty"));
 }
 
+function spark(counts) {
+  const box=el("span",null,"spark"), max=Math.max(1,...counts);
+  const plot=svg("svg",{viewBox:"0 0 108 24",role:"img","aria-label":counts.join(", ")},box);
+  counts.forEach((v,i)=>{
+    const step=108/counts.length,h=22*v/max;
+    const bar=svg("rect",{x:i*step,width:step-1,y:23-h,height:Math.max(h,1),
+      rx:1,fill:v?"var(--red)":"var(--control)"},plot);
+    svg("title",{},bar).textContent=fmt(v)+" failures";
+  });
+  return box;
+}
+
 function table() {
   if (!data) return;
   const rows=[], view=$("table");
@@ -135,14 +163,17 @@ function table() {
         fmt(m.running),fmt(m.queued),m.timed?(m.seconds/m.timed).toFixed(1)+"s":"N/A",m.tokens||m.known?fmt(m.tokens):"N/A"]);
     }
   } else if (active===2) {
-    headers=["Failure category","Failed jobs","Share of failures"];
-    for (const [kind,count] of Object.entries(data.errors).sort((a,b)=>b[1]-a[1])) {
-      rows.push([kind,fmt(count),pct(count,data.total.failed)]);
+    headers=["Cause","Workspace","Model","Task","Failures","Share","Trend · UTC"];
+    for (const m of data.failures.slice().sort((a,b)=>b.count-a.count)) {
+      const cause=el("span",m.cause.replaceAll("_"," "));
+      cause.append(el("small",m.endpoint||"Before dispatch"));
+      rows.push([cause,m.workspace,m.model||"Unassigned",m.task,fmt(m.count),
+        pct(m.count,data.total.failed),spark(m.trend)]);
     }
   } else if (active===3) {
-    headers=["Tool","Workspace","Calls","Successful","Avg. latency","Latest result","Issues"];
+    headers=["Tool","Workspace","Calls","Nonempty","Empty","Success","Avg. latency","Latest result","Issues"];
     for (const m of data.tools) {
-      rows.push([m.tool,m.workspace,fmt(m.calls),fmt(m.succeeded),
+      rows.push([m.tool,m.workspace,fmt(m.calls),fmt(m.succeeded),fmt(m.issues.empty),pct(m.succeeded,m.calls),
         m.average_ms==null?"N/A":fmt(m.average_ms)+" ms",
         !m.calls?"No calls":m.latest_issue||"Success",
         Object.entries(m.issues).map(([k,n])=>k.replaceAll("_"," ")+" × "+n).join(", ")||"None"]);
@@ -152,6 +183,29 @@ function table() {
     headers=["Workspace","Status","Endpoint","Model","Jobs"];
     for (const m of data.live) rows.push([m.workspace,m.status,m.endpoint||"Pending",m.model||"Pending",fmt(m.count)]);
   }
+  if (active===5) {
+    headers=["Model","Endpoint","Attempt success","Failures","Timed calls","P50","P95","P99"];
+    for (const m of data.inference) rows.push([m.model,m.endpoint,rate(m),fmt(m.failed),fmt(m.samples),
+      ...[m.p50,m.p95,m.p99].map(n=>n==null?"N/A":fmt(n)+" ms")]);
+  }
+  if (active===6) {
+    headers=["Model","Endpoint","Workspace","Selection","Last hour","Free slots","GPU lease","Queued","Est. wait"];
+    for (const m of data.capacity) rows.push([m.model,m.endpoint,m.workspace,m.selection,
+      m.age_s==null?"Unknown":m.latest+" · "+fmt(m.age_s)+"s ago",fmt(m.available),
+      m.admission,fmt(m.queued),m.wait==null?"N/A":fmt(m.wait)+"s"]);
+  }
+  if ([7,9,10].includes(active)) {
+    headers=[active===7?"Selection":active===9?"Client":"Task","Finished","First attempt","Eventual",
+      "Recovered","Pinned","Aligned","Different"];
+    const list=active===7?data.routing:active===9?data.callers:data.tasks;
+    for (const m of list.slice().sort(byJobs)) rows.push([m.name.replaceAll("_"," "),fmt(m.jobs),
+      pct(m.first,m.jobs),rate(m),fmt(m.recovered),fmt(m.pinned),fmt(m.aligned),fmt(m.different)]);
+  }
+  if (active===8) {
+    headers=["First attempt","Cause","Retry route","Retried","Recovered","Success"];
+    for (const m of data.retries) rows.push([m.source+" / "+m.source_model,m.cause.replaceAll("_"," "),
+      m.endpoint+" / "+m.model,fmt(m.jobs),fmt(m.recovered),rate(m)]);
+  }
   const grid=el("table"), head=grid.createTHead().insertRow(), body=grid.createTBody();
   for (const name of headers) head.append(el("th",name));
   for (const items of rows) {
@@ -160,7 +214,7 @@ function table() {
   }
   view.replaceChildren(rows.length?grid:el("p",[
     "No configured workspaces.","No assigned models.","No failed jobs in this view.","No delegated tools configured.","No active jobs."
-  ][active],"empty"));
+  ][active]||"No observations in this view.","empty"));
 }
 
 async function refresh() {

@@ -22,6 +22,7 @@ class Health(NamedTuple):
     proven: set[tuple[str, str]]
     stats: dict[tuple[str, str], ModelHealth]
     busy: set[str]
+    recovering: set[tuple[str, str]]
 
 
 def route_health(
@@ -39,16 +40,31 @@ def route_health(
         now = store.database_now(conn)
         rows = conn.execute(
             """
-            WITH ranked AS (
-                SELECT endpoint,model,status,error,finished_at,started_at,
-                       ROW_NUMBER() OVER (
-                           PARTITION BY endpoint,model ORDER BY finished_at DESC,id DESC
-                       ) AS n
+            WITH scoped AS (
+                SELECT id,endpoint,model,status,error,finished_at,started_at,routing,failure_kind
                 FROM jobs WHERE workspace=? AND owner IS NOT DISTINCT FROM ?
                     AND json_extract(request, '$.purpose')='work'
                     AND json_extract(request, '$.evaluation') IS NULL
                     AND (mode='complete')=? AND mode<>'combine' AND finished_at BETWEEN ? AND ?
-                    AND (status='succeeded' OR (status='failed' AND failure_kind='provider'))
+                    AND status IN ('succeeded','failed')
+            ), attempts AS (
+                SELECT id,endpoint,model,status,error,finished_at,
+                       COALESCE(CAST(json_extract(routing, '$.retry_started_at') AS REAL),
+                                started_at) AS started_at
+                FROM scoped WHERE status='succeeded' OR
+                    (status='failed' AND failure_kind='provider')
+                UNION ALL
+                SELECT id,json_extract(routing, '$.retry.endpoint'),
+                       json_extract(routing, '$.retry.model'),
+                       'failed','endpoint transport failed',
+                       CAST(json_extract(routing, '$.retry.failed_at') AS REAL),started_at
+                FROM scoped WHERE json_extract(routing, '$.retry.endpoint') IS NOT NULL
+            ), ranked AS (
+                SELECT endpoint,model,status,error,finished_at,started_at,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY endpoint,model ORDER BY finished_at DESC,id DESC
+                       ) AS n
+                FROM attempts
             )
             SELECT endpoint,model,status,error,finished_at,started_at FROM ranked WHERE n<=?
         """,
@@ -58,7 +74,7 @@ def route_health(
     for endpoint, model, status, error, finished, started in rows:
         key = endpoint, model
         results.setdefault(key, []).append((status, error, finished, started))
-    health = Health(set(), set(), {}, set())
+    health = Health(set(), set(), {}, set(), set())
     for key, group in results.items():
         elapsed = [max(end - start, 0) for _, _, end, start in group if start is not None]
         latest = max(t for _, _, t, _ in group)
@@ -79,9 +95,13 @@ def route_health(
                 health.proven.add(key)
         if stats.transient_failures == samples:
             stats.advice = "avoid"
-            if policy and latest + policy.pause_s > now:
+            pause = policy.pause_s if policy else 120
+            if latest + pause > now:
                 health.paused.add(key)
-                stats.pause_remaining_s = max(1, int(latest + policy.pause_s - now))
+                stats.pause_remaining_s = max(1, int(latest + pause - now))
+            else:
+                health.recovering.add(key)
+                stats.advice = "recovering"
     return health
 
 
@@ -227,6 +247,16 @@ def select_route(
         if state == "available":
             available.extend((model_route, candidate) for model_route in models)
 
+    if performance is not None and health and not request.endpoint and not request.model:
+        # An open circuit is not capacity pressure. Never turn it into overflow.
+        if any((r.endpoint, r.model) in health.paused for r in routes):
+            overflow = None
+        available = [
+            (r, c)
+            for r, c in available
+            if (r.endpoint, r.model) not in health.paused
+            and not (c.active and (r.endpoint, r.model) in health.recovering)
+        ]
     if (
         overflow
         and candidates
@@ -261,7 +291,20 @@ def select_route(
         )
     )
     chosen, first = available[0]
-    adaptive_reason = None
+    adaptive_reason = (
+        "provider_backoff"
+        if (
+            performance is not None
+            and health
+            and not request.endpoint
+            and not request.model
+            and any(
+                (r.endpoint, r.model) in health.paused and r.config.priority <= first.priority
+                for r in routes
+            )
+        )
+        else None
+    )
     expected = None
     if performance is not None and not request.endpoint and not request.model and health:
         ready = [
@@ -269,6 +312,11 @@ def select_route(
             for r, c in available
             if r.endpoint not in health.busy and (r.endpoint, r.model) not in health.paused
         ]
+        # A configured, recently proven fallback takes precedence during a pause.
+        if adaptive_reason or chosen.endpoint in health.busy:
+            proven_ready = [(r, c) for r, c in ready if (r.endpoint, r.model) in health.proven]
+            if proven_ready:
+                ready = proven_ready
         if ready and chosen != ready[0][0]:
             adaptive_reason = (
                 "gpu_contention" if chosen.endpoint in health.busy else "provider_backoff"
@@ -298,6 +346,18 @@ def select_route(
                 compared = []
     if performance is not None and evidence is None and not request.endpoint and not request.model:
         scores = [performance.get((r.endpoint, r.model)) for r, _ in top]
+        proven = [
+            (pair, s)
+            for pair, s in zip(top, scores, strict=True)
+            if s and s.evidence.samples >= min_samples
+        ]
+        if proven and len(proven) < len(top):
+            # Strong evidence wins over an unmeasured peer. Preserve configured tiers.
+            trusted = [(pair, s) for pair, s in proven if s.evidence.pass_rate >= 0.9]
+            if trusted:
+                (chosen, first), _ = max(trusted, key=lambda item: item[1].evidence.pass_rate)
+                compared = [s.evidence for _, s in proven]
+                adaptive_reason = "task_success"
         if all(s and s.evidence.samples >= min_samples for s in scores):
             fastest = min(
                 range(len(top)),
@@ -345,6 +405,19 @@ def select_route(
                     changed = alternative != chosen
                     chosen = alternative
                     break
+    if performance is not None and health and not request.endpoint and not request.model:
+        probe = next(
+            (
+                (r, c)
+                for r, c in top
+                if (r.endpoint, r.model) in health.recovering and r.endpoint not in health.busy
+            ),
+            None,
+        )
+        if probe:
+            chosen, first = probe
+            adaptive_reason = "recovery_probe"
+            expected = None
     if changed or adaptive_reason:
         reason = adaptive_reason or ("gpu_contention" if busy else "provider_backoff")
         candidates = [
