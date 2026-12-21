@@ -45,8 +45,8 @@ class ProfileInfo(BaseModel):
 
 def catalog(settings: Settings, workspace: str) -> list[ProfileInfo]:
     config = settings.workspaces.get(workspace)
-    if not config or not config.text_only:
-        raise RelayError("choose a text-only workspace")
+    if not config or not (config.text_only or config.mcp):
+        raise RelayError("choose a text-only workspace or a repository with reference tools")
     result = []
     for name in config.profiles:
         role = settings.profiles[name].role

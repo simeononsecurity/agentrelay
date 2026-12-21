@@ -111,9 +111,12 @@ def resolve(settings: Settings, workspace: str, profile: str, req: ToolRequest) 
     if keys - {field for name in names for field in available[name].inputs}:
         raise RelayError("remove unused tool inputs")
     for alias in names:
-        for field, key in settings.mcp_tools[alias].bindings.items():
+        tool = settings.mcp_tools[alias]
+        for field, key in tool.bindings.items():
             if field.lower().endswith("url"):
                 check_public_url(req.inputs[key])
+                if tool.url_hosts and urlsplit(req.inputs[key]).hostname not in tool.url_hosts:
+                    raise RelayError("URL host outside the approved reference sources")
     return [eligible[n] for n in names]
 
 
@@ -173,7 +176,7 @@ async def remote_call(server: MCPServer, tool: MCPTool, inputs: dict[str, str], 
             headers=headers,
             trust_env=False,
             follow_redirects=False,
-            transport=LimitedTransport(trust_env=False),
+            transport=LimitedTransport(trust_env=False, uds=server.unix_socket),
             timeout=server.timeout_s,
         ) as client,
         streamable_http_client(server.url, http_client=client) as streams,

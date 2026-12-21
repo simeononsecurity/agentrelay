@@ -94,8 +94,20 @@ class JobRequest(StrictModel):
 
     @model_validator(mode="after")
     def check_workspace(self) -> "JobRequest":
-        if self.assignment and (not self.workspace or self.mode != "complete"):
-            raise ValueError("profile jobs require a text workspace")
+        if self.assignment and not self.workspace:
+            raise ValueError("profile jobs require a workspace")
+        if (
+            self.assignment
+            and self.mode != "complete"
+            and (
+                self.mode not in {"inspect", "propose"}
+                or self.grant_id
+                or self.runner != "builtin"
+                or not self.assignment.mcp
+                or set(self.assignment.model_dump(exclude_none=True)) != {"profile", "mcp"}
+            )
+        ):
+            raise ValueError("repository lookups require a built-in job with only profile and mcp")
         if self.grant_id and (self.mode != "inspect" or self.runner != "builtin"):
             raise ValueError("temporary grants permit only built-in inspection")
         if self.workspace is None and self.mode != "complete":

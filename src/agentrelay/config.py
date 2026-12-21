@@ -237,12 +237,19 @@ class Profile(StrictModel):
 
 
 class MCPServer(StrictModel):
+    unix_socket: str | None = Field(default=None, min_length=1, max_length=1024)
     url: str = Field(min_length=1, max_length=2048)
     token_env: EnvName | None = None
     timeout_s: float = Field(default=20, ge=1, le=90)
 
     @model_validator(mode="after")
     def validate_url(self) -> "MCPServer":
+        if self.unix_socket and (
+            not Path(self.unix_socket).is_absolute()
+            or self.url != "http://localhost/mcp"
+            or self.token_env
+        ):
+            raise ValueError("use an absolute socket and http://localhost/mcp without a token")
         u = urlsplit(self.url)
         if (
             not u.hostname
@@ -266,6 +273,16 @@ class MCPTool(StrictModel):
     allow_unannotated: bool = False
     visibility: Literal["public", "private"] = "public"
     counts_only: bool = False
+    url_hosts: list[str] = Field(default_factory=list, max_length=32)
+
+    @model_validator(mode="after")
+    def validate_hosts(self) -> "MCPTool":
+        if self.url_hosts and (
+            not any(k.lower().endswith("url") for k in self.bindings)
+            or any(not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", h) for h in self.url_hosts)
+        ):
+            raise ValueError("url_hosts requires bound URLs and exact lowercase DNS names")
+        return self
 
 
 class MCPPolicy(StrictModel):
@@ -321,8 +338,8 @@ class Workspace(StrictModel):
             raise ValueError("image processing requires a retention period")
         if self.embedding_endpoint and not (self.text_only and self.retention_days):
             raise ValueError("embeddings require a text-only workspace with retention")
-        if self.mcp and not (self.text_only and self.retention_days):
-            raise ValueError("MCP profiles require a text-only workspace with retention")
+        if self.mcp and (self.temporary or not self.retention_days):
+            raise ValueError("MCP profiles require a permanent workspace with retention")
         if self.text_only or self.temporary:
             if self.text_only and self.temporary:
                 raise ValueError("temporary repositories cannot be text-only")
@@ -342,7 +359,7 @@ class Workspace(StrictModel):
         elif not self.path or not self.include:
             raise ValueError("repository workspaces require path and include")
         if not self.text_only and (
-            self.profiles
+            (self.profiles and (not self.mcp or set(self.profiles) != self.mcp.profiles.keys()))
             or self.research_sources
             or self.allow_pdf
             or self.allow_images
@@ -400,7 +417,13 @@ class Settings(StrictModel):
         for alias, tool in self.mcp_tools.items():
             if tool.server not in self.mcp_servers or tool.constants.keys() & tool.bindings.keys():
                 raise ValueError("invalid MCP tool server or conflicting argument bindings")
-            if alias == "request_tool_access" or tool.name.lower().endswith(
+            if alias in {
+                "request_tool_access",
+                "list_files",
+                "read_file",
+                "write_file",
+                "delete_file",
+            } or tool.name.lower().endswith(
                 (
                     "submit_profile_job",
                     "submit_tool_enabled_job",
@@ -473,6 +496,11 @@ class Settings(StrictModel):
                         in {"create_embeddings", "semantic_search", "find_similar_jobs"}
                     ):
                         raise ValueError("invalid MCP profile or tool grant")
+                    if not workspace.text_only and (
+                        self.profiles[profile].role not in {"reasoner", "architect"}
+                        or any(self.mcp_tools[a].visibility != "public" for a in aliases)
+                    ):
+                        raise ValueError("repository profiles support public reference tools only")
                     if len({self.mcp_tools[a].visibility for a in aliases}) != 1:
                         raise ValueError("separate public and private MCP tools by profile")
                 for endpoint, models in workspace.mcp.models.items():
@@ -582,6 +610,12 @@ class Settings(StrictModel):
         for key in ("mcp_tools", "mcp_servers"):
             if not policy[key]:
                 del policy[key]
+        for server in policy.get("mcp_servers", {}).values():
+            if server["unix_socket"] is None:
+                del server["unix_socket"]
+        for tool in policy.get("mcp_tools", {}).values():
+            if not tool["url_hosts"]:
+                del tool["url_hosts"]
         if policy["sandbox"] is None:
             del policy["sandbox"]
         for endpoint in policy["endpoints"].values():

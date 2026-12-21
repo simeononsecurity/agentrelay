@@ -338,8 +338,13 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         runner: Runner = "builtin",
         grant_id: JobId | None = None,
         purpose: Purpose = "work",
+        assignment: Assignment | None = None,
     ) -> JobDetail:
-        """Inspect or propose a patch. Temporary workspaces require grant_id and inspect mode."""
+        """Inspect or propose a patch. Temporary workspaces require grant_id and inspect mode.
+
+        For public lookups on a permanent built-in job, pass assignment.profile and
+        assignment.mcp with caller-approved public inputs.
+        """
         client = authorize("submit_workspace_job", workspace=workspace, scoped=True, right="submit")
         return await relay.submit(
             JobRequest(
@@ -348,6 +353,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
                 mode=mode,
                 runner=runner,
                 grant_id=grant_id,
+                assignment=assignment,
                 purpose=purpose_for(request_id, purpose),
                 endpoint=endpoint,
                 model=model,

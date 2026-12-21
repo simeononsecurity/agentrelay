@@ -13,7 +13,7 @@ from test_profiles import configuration, execute, job
 
 from agentrelay import USER_AGENT, __version__, tool_access
 from agentrelay.config import Settings
-from agentrelay.domain import RelayError, ToolRequest
+from agentrelay.domain import JobRequest, RelayError, ToolRequest
 from agentrelay.mcp_server import create_server
 from agentrelay.remote import RemotePrincipal, audit_history
 from agentrelay.service import Relay
@@ -307,3 +307,121 @@ def test_tool_failure_redacts_errors(relay, monkeypatch):
         assert tool_access.history(relay.store, result.id)[0].outcome == "failed"
 
     asyncio.run(verify())
+
+
+def repo_settings(tmp_path):
+    data = settings(tmp_path)
+    data["mcp_tools"]["source"]["url_hosts"] = ["docs.example.org"]
+    data["workspaces"]["demo"].update(
+        profiles=["planner"],
+        retention_days=1,
+        mcp={"profiles": {"planner": ["source"]}, "models": {"alpha": ["fixture"]}},
+    )
+    return data
+
+
+def test_repository_references_are_bound_and_file_tools_stay_local(tmp_path, monkeypatch):
+    relay = Relay(Settings.model_validate(repo_settings(tmp_path)), Store(tmp_path / "state"))
+    server = create_server(relay)
+    approved = "https://docs.example.org/reference"
+    seen = []
+
+    async def lookup(config, tool, inputs, limit):
+        seen.append((tool.name, inputs))
+        return "public reference"
+
+    monkeypatch.setattr(tool_access, "remote_call", lookup)
+
+    def provider(req):
+        data = json.loads(req.content)
+        if len(data["messages"]) == 2:
+            assert {t["function"]["name"] for t in data["tools"]} == {
+                "read_file",
+                "list_files",
+                "source",
+            }
+            return completion(
+                "",
+                [
+                    call("a", "read_file", path="app.py"),
+                    call("b", "source", url="https://elsewhere.example.org"),
+                    call("c", "source"),
+                ],
+            )
+        assert "value = 1" in data["messages"][-3]["content"]
+        assert "unavailable" in data["messages"][-2]["content"]
+        assert "public reference" in data["messages"][-1]["content"]
+        return completion("checked")
+
+    async def verify():
+        _, roles = await server.call_tool("list_agent_profiles", {"workspace": "demo"})
+        assert [x["name"] for x in roles["result"]] == ["planner"]
+        payload = dict(
+            workspace="demo",
+            task="Review code",
+            assignment={"profile": "planner", "mcp": {"inputs": {"page": approved}}},
+        )
+        assert [r.endpoint for r in relay.routes(JobRequest(**payload))] == ["alpha"]
+        _, submitted = await server.call_tool("submit_workspace_job", payload)
+        result = await execute(relay, relay.store.job(submitted["id"]), provider)
+        assert result.commit and result.result == "checked", result.error
+        assert seen == [("fetch", {"page": approved})]
+        assert [e.outcome for e in tool_access.history(relay.store, result.id)] == [
+            "denied",
+            "succeeded",
+        ]
+
+    asyncio.run(verify())
+
+
+@pytest.mark.parametrize(
+    "bad", ["private", "temporary", "collision", "wildcard", "no_retention", "socket", "token"]
+)
+def test_bad_repository_policy(tmp_path, bad):
+    data = repo_settings(tmp_path)
+    ws = data["workspaces"]["demo"]
+    if bad == "private":
+        data["mcp_tools"]["source"]["visibility"] = "private"
+    if bad == "temporary":
+        data["workspaces"]["temporary"].update(
+            profiles=ws["profiles"], mcp=ws["mcp"], retention_days=1
+        )
+    if bad == "collision":
+        data["mcp_tools"]["read_file"] = data["mcp_tools"].pop("source")
+        ws["mcp"]["profiles"]["planner"] = ["read_file"]
+        data["workspaces"]["general"]["mcp"]["profiles"]["reasoner"] = ["read_docs"]
+    if bad == "wildcard":
+        data["mcp_tools"]["source"]["url_hosts"] = ["*.example.org"]
+    if bad == "no_retention":
+        ws.pop("retention_days")
+    if bad == "socket":
+        data["mcp_servers"]["docs"]["unix_socket"] = "relative"
+    if bad == "token":
+        data["mcp_servers"]["docs"].update(
+            url="http://localhost/mcp", unix_socket="/run/docs.sock", token_env="TOKEN"
+        )
+    with pytest.raises(ValueError):
+        Settings.model_validate(data)
+
+
+def test_repository_denial_before_queue(tmp_path):
+    relay = Relay(Settings.model_validate(repo_settings(tmp_path)), Store(tmp_path / "state"))
+    for url in ["https://docs.example.org.bad.example/", "https://elsewhere.example.org"]:
+        req = JobRequest(
+            workspace="demo",
+            task="test",
+            assignment={"profile": "planner", "mcp": {"inputs": {"page": url}}},
+        )
+        with pytest.raises(RelayError, match="host"):
+            asyncio.run(relay.submit(req))
+    for extra in [{"parent_job_id": "0" * 32}, {"review_text": "hidden"}]:
+        with pytest.raises(ValueError):
+            JobRequest(
+                workspace="demo", task="test", assignment={"profile": "planner", "mcp": {}, **extra}
+            )
+    for other in [dict(runner="opencode"), dict(grant_id="1" * 32)]:
+        with pytest.raises(ValueError):
+            JobRequest(
+                workspace="demo", task="test", assignment={"profile": "planner", "mcp": {}}, **other
+            )
+    assert not relay.store.pending()

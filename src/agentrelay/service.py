@@ -137,7 +137,7 @@ class Relay:
                 text_only=workspace.text_only,
                 temporary=workspace.temporary,
                 profiles=[x.name for x in catalog(self.settings, name)]
-                if workspace.text_only
+                if workspace.text_only or workspace.mcp
                 else [],
                 overflow=workspace.overflow,
                 endpoints=workspace.endpoints,

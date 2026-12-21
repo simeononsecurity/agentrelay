@@ -1,6 +1,6 @@
 # Delegate read-only MCP tools
 
-Tool access starts disabled. A profile job needs a workspace grant, an approved model and an explicit `assignment.mcp` object. Ordinary text jobs, repository jobs and embedding roles have no access to these tools.
+Tool access starts disabled. A profile job needs a workspace grant, an approved model and an explicit `assignment.mcp` object. Ordinary text jobs, temporary checkouts, OpenCode runners and embedding roles have no access to these tools.
 
 ## Configure one lookup
 
@@ -74,6 +74,30 @@ Grant the workspace and submission rights to the intended [remote clients](servi
 | Add `mcp.dynamic = true` | The model first requests individual aliases from the selected subset for this job |
 
 Bindings map downstream argument names to caller input keys. Constants stay fixed. The model calls each lookup at most once with empty arguments. The worker rejects unapproved names, argument changes and unused inputs. A model-side request never expands the operator or caller grants. Each new job needs its own opt-in.
+
+## Repository documentation
+
+For a permanent Git workspace, grant a `reasoner` or `architect` profile and public aliases only. Keep the existing checkout and file rules. Set `retention_days` and `profiles` on the workspace and configure the same MCP tables as above. Submit through `submit_workspace_job` with the built-in runner.
+
+```json
+{
+  "workspace": "demo",
+  "mode": "inspect",
+  "task": "Compare the implementation with the published reference.",
+  "assignment": {
+    "profile": "architect",
+    "mcp": {"inputs": {"topic": "published API reference"}, "tools": ["find_manual"]}
+  }
+}
+```
+
+The worker keeps local file calls separate from downstream lookups. File contents never become lookup arguments. The approved model sees both. Tool-enabled jobs skip overflow routes. Omit `assignment` for standard repository work. Use `url_hosts = ["docs.example.org"]` on a URL tool to restrict caller URLs to exact DNS names. Require redirect and address controls at the fetch service too.
+
+## Private services
+
+Bind a private service to an owner-only Unix socket with `url = "http://localhost/mcp"` and `unix_socket = "/run/example.sock"`. Socket permissions control access. The worker refuses a bearer token on this transport.
+
+For project memory, dedicate a workspace and read-only service to each bank. Fix the bank on the service side. Expose a single query binding, keep the service credential outside the worker, disable sessions and restrict inference to approved local routes. Verify a cross-project alias fails before any upstream call. Leave automation tools ungranted until an operator verifies a specific workflow and its effects.
 
 ## Trust and limits
 
