@@ -4,6 +4,7 @@
 
 | Version | Highlights | Upgrade guide |
 | --- | --- | --- |
+| [0.7.1](release-0.7.1.md) | Repository documentation tools, exact URL host restrictions, Unix sockets and missing lookup warnings | [Check existing aliases](release-0.7.1.md#upgrade) |
 | [0.7.0](release-0.7.md) | Delegated MCP tools, per-job audit history and versioned HTTP identification | [Review tool grants](release-0.7.md#upgrade) |
 | [0.6.0](release-0.6.md) | Profiles, vision, embeddings, routing health and delegation reports | [Configure profiles](release-0.6.md#upgrade) |
 | [0.5.0](release-0.5.md) | Model pricing, selection guidance and optional overflow | [Review routes](release-0.5.md#upgrade) |

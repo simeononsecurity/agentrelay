@@ -12,7 +12,7 @@ Delegate coding, research, analysis and review across AI endpoints through MCP. 
 | --- | --- |
 | Review code and verify patches | [Sandboxed OpenCode](docs/opencode.md) · [Parallel jobs and protected checks](docs/batches-and-scorecards.md) |
 | Delegate a task without a repository | [Agent profiles](docs/profiles.md) · [Sessions](docs/profiles.md#continue-a-session) · [Temporary checkout access](docs/profiles.md#temporary-repository-access) |
-| Give an agent a read-only lookup | [Configure MCP grants](docs/delegated-tools.md) · [Run a tool-enabled job](docs/delegated-tools.md#run-a-job) |
+| Give an agent a read-only lookup | [Configure MCP grants](docs/delegated-tools.md) · [Profile jobs](docs/delegated-tools.md#run-a-job) · [Repository jobs](docs/delegated-tools.md#repository-documentation) |
 | Analyze images or rank text | [Vision](docs/profiles.md#vision) · [Embeddings and semantic search](docs/embeddings.md) |
 | Route jobs across models | [Health](docs/profiles.md#health-before-routing) · [Model selection](docs/service-operations.md#choosing-a-model) · [Costs](docs/service-operations.md#model-costs) · [Optional overflow](docs/service-operations.md#openrouter-overflow) |
 | Operate a remote service | [Docker](docs/mcp-container.md) · [Authentication](docs/service-operations.md#oidc-access-and-job-ownership) · [Distributed workers](docs/service-operations.md#run-workers-on-separate-hosts) |
