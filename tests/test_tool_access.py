@@ -303,7 +303,9 @@ def test_tool_failure_redacts_errors(relay, monkeypatch):
     async def verify():
         saved = await relay.submit(job(mcp={"inputs": {"topic": "public"}}))
         result = await execute(relay, saved, provider)
-        assert result.result == "insufficient evidence"
+        assert result.result.startswith("AgentRelay warning. No delegated MCP lookup succeeded.")
+        assert result.result.endswith("\n\ninsufficient evidence")
+        assert "PRIVATE_RESPONSE" not in result.result
         assert tool_access.history(relay.store, result.id)[0].outcome == "failed"
 
     asyncio.run(verify())
@@ -318,6 +320,39 @@ def repo_settings(tmp_path):
         mcp={"profiles": {"planner": ["source"]}, "models": {"alpha": ["fixture"]}},
     )
     return data
+
+
+@pytest.mark.parametrize("event", ["skipped", "local", "denied", "allowed"])
+def test_repository_warning_without_downstream_evidence(tmp_path, event):
+    relay = Relay(Settings.model_validate(repo_settings(tmp_path)), Store(tmp_path / "state"))
+
+    def provider(req):
+        if len(json.loads(req.content)["messages"]) == 2 and event != "skipped":
+            action = {
+                "local": call("a", "read_file", path="app.py"),
+                "denied": call("b", "source", url="https://elsewhere.example.org"),
+                "allowed": call("c", "request_tool_access", tool="source"),
+            }[event]
+            return completion("", [action])
+        return completion("The reference says so.")
+
+    async def verify():
+        policy = {"inputs": {"page": "https://docs.example.org/"}, "dynamic": event == "allowed"}
+        saved = await relay.submit(
+            JobRequest(
+                workspace="demo",
+                task="Review code",
+                assignment={"profile": "planner", "mcp": policy},
+            )
+        )
+        result = await execute(relay, saved, provider)
+        assert result.commit and result.result.startswith("AgentRelay warning."), result.error
+        assert result.result.endswith("\n\nThe reference says so.")
+        assert [x.outcome for x in tool_access.history(relay.store, result.id)] == (
+            [] if event in {"local", "skipped"} else [event]
+        )
+
+    asyncio.run(verify())
 
 
 def test_repository_references_are_bound_and_file_tools_stay_local(tmp_path, monkeypatch):

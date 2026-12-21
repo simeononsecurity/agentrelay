@@ -260,6 +260,7 @@ class JobTools:
         self.active = set() if self.req.dynamic else set(self.available)
         self.remaining = self.policy.max_calls
         self.seconds = self.policy.max_seconds
+        self.lookup_succeeded = False
 
     def specs(self) -> list[dict]:
         if self.remaining <= 0 or self.seconds <= 0:
@@ -329,6 +330,7 @@ class JobTools:
             async with asyncio.timeout(min(server.timeout_s, self.seconds)):
                 text = await remote_call(server, tool, self.req.inputs, self.policy.result_chars)
             outcome = "succeeded"
+            self.lookup_succeeded = True
             return json.dumps({"untrusted_evidence": text}, ensure_ascii=False), False
         except Exception:
             # Never include upstream errors, URLs, credentials or response bodies.

@@ -101,6 +101,7 @@ For project memory, dedicate a workspace and read-only service to each bank. Fix
 
 ## Trust and limits
 
+- A successful job means the model finished. Check `tool_history` for a `succeeded` event on each cited tool. When no delegated lookup succeeds, AgentRelay prefixes the answer with a warning. A local file read or an access grant alone does not count. Verify cited facts against the source even after a successful call.
 - Review each downstream operation and restrict its credentials. The worker checks exact tool names, required and supplied argument names and read-only annotations at call time. Annotations are server claims. Grant only verified read operations. Keep shell, writes, further delegation and unrestricted history outside the allowlist. Use `allow_unannotated = true` only for an individually reviewed tool without a read-only hint. Explicit write or destructive hints still block calls.
 - Keep public and private aliases in separate profiles with `visibility = "public"` or `"private"`. Choose model routes approved for every profile in the workspace. Visibility is a grouping rule. The operator controls where data goes.
 - Only send approved lookup values. The worker sends bindings and constants to the tool. The model receives the job context, lookup inputs and bounded untrusted text. URL arguments ending in `url` require HTTPS DNS names. Enforce destination, DNS and redirect rules at the fetch service and network boundary.
