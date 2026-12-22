@@ -276,7 +276,8 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
     ) -> list[Recommendation]:
         """Suggest approved automatic routes. No inference. Supply both token counts for USD
         microdollar estimates. Null means unknown. Verify project identity before submission.
-        For tools, pass category=tools and an alias. Recommendations reserve no capacity.
+        For tools, pass category=tools and an alias. For reviewer, document or analyst,
+        pass category=reasoning and the explicit profile. Recommendations reserve no capacity.
         """
         client = authorize(
             "recommend_delegation", workspace=workspace, scoped=workspace is not None

@@ -74,7 +74,7 @@ Call `recommend_delegation` with an optional workspace and profile. No task text
 {"category":"tools","workspace":"reference","tool":"find_manual","input_tokens":2400,"output_tokens":500}
 ```
 
-- Choose `coding`, `reasoning`, `research`, `tools`, `vision` or `embeddings`. Use `tools` for delegated MCP, including research through connectors. Use `research` for native public sources.
+- Choose `coding`, `reasoning`, `research`, `tools`, `vision` or `embeddings`. Use `tools` for delegated MCP, including research through connectors. Use `research` for native public sources. For reviewer, document and analyst roles, select `reasoning` with the exact profile. Estimates reserve the configured output window when checking context fit.
 - Each result suggests an authorized workspace, profile where applicable and automatic model route. Verify project identity before submitting. Temporary grants, explicit routes and overflow are excluded.
 - Supply both token counts for estimated and reference costs in USD microdollars. Unknown values stay null. Wait estimates combine measured queue delay with a rough count of queued work and available slots. Completion estimates add typical successful runtime. Estimates reserve no capacity. The worker checks current credentials, budgets and cooldowns at dispatch.
 - Adaptive routing defaults to five comparable samples. Set `adaptive_min_samples` from 3 to 100 in each workspace. Configure the worker and listener identically.

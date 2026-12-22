@@ -291,3 +291,44 @@ def test_policy_model_and_no_replay_after_first_turn(tmp_path):
 
     result = asyncio.run(once(relay, JobRequest(workspace="demo", task="read"), handler))
     assert result.status == "failed" and len(sent) == 2 and not result.routing.retry
+
+
+def test_recommendation_matches_profile_and_dispatch_limits(tmp_path):
+    from agentrelay.mcp_server import create_server
+
+    relay = setup(tmp_path)
+    for endpoint in relay.settings.endpoints.values():
+        endpoint.models["fixture"].context_tokens = 4096
+    server = create_server(relay)
+
+    async def lookup(**kwargs):
+        _, result = await server.call_tool(
+            "recommend_delegation", {"workspace": "general", "category": "reasoning", **kwargs}
+        )
+        return result["result"]
+
+    assert asyncio.run(lookup())[0]["profile"] in ("reasoner", "architect", "planner")
+    for profile in ("reviewer", "document", "analyst"):
+        assert asyncio.run(lookup(profile=profile))[0]["profile"] == profile
+    assert not asyncio.run(lookup(profile="unlisted"))
+    assert not asyncio.run(lookup(input_tokens=3000, output_tokens=20))
+    assert not asyncio.run(lookup(input_tokens=20, output_tokens=3000))
+
+
+def test_capacity_hint_rejects_unsafe_files(tmp_path):
+    hint = tmp_path / "hint"
+    cfg = GpuAdmission(
+        directory=str(tmp_path), gpu_ids=[0], runtime_id="a", capacity_file=str(hint)
+    )
+    target = tmp_path / "target"
+    target.write_text(json.dumps(dict(runtime_id="a", startup_s=90, state="busy")))
+    hint.symlink_to(target)
+    assert capacity_hint(cfg) == ("unknown", 0)
+    hint.unlink()
+    hint.hardlink_to(target)
+    assert capacity_hint(cfg) == ("unknown", 0)
+    target.unlink()
+    hint.chmod(0o666)
+    assert capacity_hint(cfg) == ("unknown", 0)
+    hint.chmod(0o600)
+    assert capacity_hint(cfg) == ("busy", 90)

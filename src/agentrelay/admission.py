@@ -29,6 +29,7 @@ def capacity_hint(config: GpuAdmission | None) -> tuple[str, int]:
             info = os.fstat(fd)
             if (
                 not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1
                 or info.st_uid not in (0, os.geteuid())
                 or info.st_mode & 0o022
                 or not 0 <= time.time() - info.st_mtime <= 15

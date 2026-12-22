@@ -130,7 +130,9 @@ def recommend(relay: Relay, owners, category: TaskClass, profile, tool, inputs, 
             continue
         roles = {
             "research": {"researcher"},
-            "reasoning": {"reasoner", "architect"},
+            # Attachment roles are valid reasoning jobs, but require explicit selection.
+            "reasoning": {"reasoner", "architect"}
+            | ({"reviewer", "document", "analyst"} if profile else set()),
             "vision": {"vision"},
             "embeddings": embeddings.ROLES,
         }
@@ -161,9 +163,13 @@ def recommend(relay: Relay, owners, category: TaskClass, profile, tool, inputs, 
         routes = [
             r
             for r in relay.routes(req)
-            if not r.model_config.context_tokens
-            or (inputs or 0) + (outputs if outputs is not None else r.config.max_output_tokens)
-            <= r.model_config.context_tokens
+            if (outputs or 0) <= r.config.max_output_tokens
+            and (
+                not r.model_config.context_tokens
+                or (inputs or 0)
+                + (0 if r.model_config.embedding_dimensions else r.config.max_output_tokens)
+                <= r.model_config.context_tokens
+            )
         ]
         if not routes:
             continue
