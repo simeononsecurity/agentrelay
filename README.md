@@ -1,37 +1,27 @@
 # AgentRelay
 
-Delegate coding, research, analysis and review across AI endpoints through MCP. Workspaces set permissions. [Agent profiles](docs/profiles.md) define roles and inputs.
+Delegate code reviews, research and other tasks to multiple model endpoints through one MCP server. Each workspace sets which files, models and tools an agent has permission to use.
 
-[Quick start](#quick-start) · [MCP tools](#mcp-tools) · [Demos](#demos) · [Docker](docs/mcp-container.md) · [Release notes](docs/releases.md) · [Latest release](https://github.com/simeononsecurity/agentrelay/releases/latest)
+[Quick start](#quick-start) · [Dashboard](#dashboard) · [Demos](#demos) · [MCP tools](#mcp-tools) · [Docker](docs/mcp-container.md) · [Release notes](docs/releases.md) · [Latest release](https://github.com/simeononsecurity/agentrelay/releases/latest)
 
 [![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/simeononsecurity/agentrelay)
 
-## Choose a workflow
+[![AgentRelay in dark mode. A seven-day activity chart sits beside model usage, with job counts and success rates for four sample workspaces below.](docs/demo/dashboard.png)](#dashboard)
 
-| Goal | Start here |
-| --- | --- |
-| See usage, failures and model performance | [Optional read-only dashboard](docs/operators.md#activity-dashboard) |
-| Diagnose failed jobs and tune retries | [Reliability targets](docs/operators.md#reliability-targets) · [Local recovery](docs/operators.md#local-recovery) |
-| Plan a delegation or refresh a snapshot | [Recommendations and adaptive routing](docs/operators.md#recommendations) · [Local snapshot sync](docs/operators.md#snapshot-sync) |
-| Review code and verify patches | [Sandboxed OpenCode](docs/opencode.md) · [Parallel jobs and protected checks](docs/batches-and-scorecards.md) |
-| Delegate a task without a repository | [Agent profiles](docs/profiles.md) · [Sessions](docs/profiles.md#continue-a-session) · [Temporary checkout access](docs/profiles.md#temporary-repository-access) |
-| Give an agent a read-only lookup | [Configure MCP grants](docs/delegated-tools.md) · [Profile jobs](docs/delegated-tools.md#run-a-job) · [Repository jobs](docs/delegated-tools.md#repository-documentation) |
-| Analyze images or rank text | [Vision](docs/profiles.md#vision) · [Embeddings and semantic search](docs/embeddings.md) |
-| Route jobs across models | [Health](docs/profiles.md#health-before-routing) · [Model selection](docs/service-operations.md#choosing-a-model) · [Costs](docs/service-operations.md#model-costs) · [Optional overflow](docs/service-operations.md#openrouter-overflow) |
-| Operate a remote service | [Docker](docs/mcp-container.md) · [Authentication](docs/service-operations.md#oidc-access-and-job-ownership) · [Distributed workers](docs/service-operations.md#run-workers-on-separate-hosts) |
+*The optional read-only dashboard. All workspace names, model names, dates, costs and activity in the dashboard examples are synthetic.*
 
 ## Quick start
 
 Requires Git, Python 3.12–3.15, and uv on macOS or Linux. OpenCode and protected checks also require Docker.
 
-1. Install the project and create a local configuration.
+1. From the repository root, install the project and create a local configuration.
 
    ```sh
    uv sync --locked
    cp agentrelay.example.toml agentrelay.toml
    ```
 
-2. Set the API root and exact model ID in [your configuration](agentrelay.example.toml). Enable a Git workspace or a [text-only workspace](docs/profiles.md#configure-a-workspace). Probe a configured endpoint and start the worker.
+2. Set the API root and exact model ID in [your configuration](agentrelay.example.toml). Uncomment a Git workspace or a [text-only workspace](docs/profiles.md#configure-a-workspace) and its referenced profiles. Probe a configured endpoint and start the worker.
 
    ```sh
    uv run agentrelay --config agentrelay.toml check --endpoint local
@@ -74,8 +64,8 @@ Use a writable workspace alias from your configuration. Replace `<JOB_ID>` with 
 
 ```sh
 uv run agentrelay submit --workspace demo --mode propose 'Add input validation.'
-uv run agentrelay status <JOB_ID>
-uv run agentrelay patch <JOB_ID> > proposal.patch
+uv run agentrelay status "<JOB_ID>"
+uv run agentrelay patch "<JOB_ID>" > proposal.patch
 git apply --check -p2 proposal.patch
 ```
 
@@ -83,21 +73,67 @@ Add `--runner opencode` for a workspace configured with the [OpenCode runner and
 
 </details>
 
+## Dashboard
+
+With the worker running, open a second terminal and start the [read-only dashboard](docs/operators.md#activity-dashboard).
+
+```sh
+uv run agentrelay --config agentrelay.toml dashboard
+```
+
+Open [the local dashboard](http://127.0.0.1:8766/). The page refreshes every 30 seconds. Keep the port private. The dashboard has no login and shows aggregate activity across all configured workspaces and owners.
+
 ## Demos
 
-The demos show real AgentRelay MCP and Docker runs using a synthetic shipping repository and simulated inference. The screens show selected results from the runs.
+### Separate work from tests
 
-### Run two proposals in parallel
+Which failures affected real tasks? In this example, **30 of 35 failures came from tests**. Select **Work only** to see the five failures in `checkout`. Switch to **Tests only** to investigate the other 30.
+
+![In light mode, the dashboard switches from all jobs to work, then the checkout workspace, then tests. Work succeeded 99.5% of the time and tests succeeded 85.7%.](docs/demo/dashboard-filters.gif)
+
+### Trace timeouts and retries
+
+With **Work only** selected, open **Errors** to find the five jobs still marked failed. **Retries** shows 25 other jobs recovered on alternate routes. **Reliability** counts all 30 failed attempts and shows latency by model.
+
+![The dark dashboard moves from workspace totals to timeout errors, successful retry routes and model latency percentiles.](docs/demo/dashboard-retries.gif)
+
+[How to read reliability metrics](docs/operators.md#reliability-targets) · [Configure local recovery](docs/operators.md#local-recovery)
+
+### Review code changes
+
+These two demos use real MCP and Docker runs with a synthetic shipping repository and simulated inference.
+
+<details>
+<summary>Run two proposals in parallel</summary>
 
 Two OpenCode jobs start on different inference routes from one Git commit. Each job returns a patch, and the batch flags their shared file for review.
 
 ![AgentRelay submits two proposals, shows both inference routes active, and flags src/shipping.py for review.](docs/demo/parallel-proposals.gif)
 
-### Combine patches and verify
+</details>
+
+<details>
+<summary>Combine patches and verify</summary>
 
 AgentRelay merges edits to separate lines, runs the same protected check on the base and candidate in offline Docker containers, and returns a combined patch.
 
 ![AgentRelay combines two proposals. The base fails the protected check, the candidate passes, and Git confirms the patch applies.](docs/demo/combined-verification.gif)
+
+</details>
+
+## Choose a workflow
+
+| Goal | Start here |
+| --- | --- |
+| See usage, failures and model performance | [Optional read-only dashboard](docs/operators.md#activity-dashboard) |
+| Diagnose failed jobs and tune retries | [Reliability targets](docs/operators.md#reliability-targets) · [Local recovery](docs/operators.md#local-recovery) |
+| Plan a delegation or refresh a snapshot | [Recommendations and adaptive routing](docs/operators.md#recommendations) · [Local snapshot sync](docs/operators.md#snapshot-sync) |
+| Review code and verify patches | [Sandboxed OpenCode](docs/opencode.md) · [Parallel jobs and protected checks](docs/batches-and-scorecards.md) |
+| Delegate a task without a repository | [Agent profiles](docs/profiles.md) · [Sessions](docs/profiles.md#continue-a-session) · [Temporary checkout access](docs/profiles.md#temporary-repository-access) |
+| Give an agent a read-only lookup | [Configure MCP grants](docs/delegated-tools.md) · [Profile jobs](docs/delegated-tools.md#run-a-job) · [Repository jobs](docs/delegated-tools.md#repository-documentation) |
+| Analyze images or rank text | [Vision](docs/profiles.md#vision) · [Embeddings and semantic search](docs/embeddings.md) |
+| Route jobs across models | [Health](docs/profiles.md#health-before-routing) · [Model selection](docs/service-operations.md#choosing-a-model) · [Costs](docs/service-operations.md#model-costs) · [Optional overflow](docs/service-operations.md#openrouter-overflow) |
+| Operate a remote service | [Docker](docs/mcp-container.md) · [Authentication](docs/service-operations.md#oidc-access-and-job-ownership) · [Distributed workers](docs/service-operations.md#run-workers-on-separate-hosts) |
 
 ## How a job moves
 
@@ -119,6 +155,11 @@ flowchart LR
 - A proposal returns a patch and any configured check evidence. Review the patch in a clean checkout before applying it.
 
 ## MCP tools
+
+For a first text task, choose a text-only workspace with `list_allowed_workspaces`, check `recommend_delegation`, then call `submit_text_completion`. Pass the returned job ID to `get_job_status`.
+
+<details>
+<summary>Browse MCP tools by task</summary>
 
 | Task | Tools |
 | --- | --- |
@@ -142,6 +183,8 @@ Use a stable `request_id` for safe submission retries. For tool-free text jobs, 
 Use `record_delegation_skip` for a reason code and `get_delegation_report` for work, test and skip counts.
 
 Add `--canonical-only` after `mcp` or `mcp-http` to advertise 36 tools. The default retains 13 compatibility aliases. [Recover a submission](docs/release-0.4.md#recover-a-lost-reply)
+
+</details>
 
 Outbound model, embedding, research and MCP requests identify the installed package with `User-Agent: AgentRelay/<version>`. Proxies control headers on subsequent hops.
 
