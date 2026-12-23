@@ -2,7 +2,7 @@
 
 Delegate code reviews, research and other tasks to multiple model endpoints through one MCP server. Each workspace sets which files, models and tools an agent has permission to use.
 
-[Quick start](#quick-start) · [Dashboard](#dashboard) · [Demos](#demos) · [MCP tools](#mcp-tools) · [Docker](docs/mcp-container.md) · [Release notes](docs/releases.md) · [Latest release](https://github.com/simeononsecurity/agentrelay/releases/latest)
+[Quick start](#quick-start) · [Upgrade to 0.10.0](#upgrade-to-0100) · [Dashboard](#dashboard) · [Demos](#demos) · [MCP tools](#mcp-tools) · [Docker](docs/mcp-container.md) · [Release notes](docs/releases.md) · [Latest release](https://github.com/simeononsecurity/agentrelay/releases/latest)
 
 [![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/simeononsecurity/agentrelay)
 
@@ -73,6 +73,29 @@ Add `--runner opencode` for a workspace configured with the [OpenCode runner and
 
 </details>
 
+## Upgrade to 0.10.0
+
+Drain the queue and back up your configuration and job database. Upgrade the worker, MCP server and dashboard together, then refresh MCP tool discovery. The 0.9.0 database schema stays compatible.
+
+**Offline profile sandbox**
+
+Rebuild the image on each worker host for the [Pillow security fix](docs/release-0.10.md#profile-sandbox-security-update). Set `profile_sandbox.image` to the full ID printed below before restarting the worker.
+
+```sh
+docker build -f Dockerfile.profiles -t agentrelay-profiles:local .
+docker image inspect --format '{{.Id}}' agentrelay-profiles:local
+```
+
+| New option | When to enable |
+| --- | --- |
+| [Task routing](docs/operators.md#adaptive-output-and-recovery) | Set `preferred_for` to `simple` for extraction or `complex` for code review. Explicit model pins take precedence. |
+| [Local recovery](docs/operators.md#local-recovery) | Allow one continuation after a length stop or one retry after a transient model failure. Reuse prepared evidence without repeating a lookup. |
+| [Vision timeouts](docs/operators.md#adaptive-output-and-recovery) | Set `adaptive_timeout_s` above `timeout_s` to leave room for image processing, GPU waits and model loading. |
+| [Broker checks](docs/operators.md#broker-health) | Monitor individual backends. A monitored endpoint needs at least one ready backend before dispatch. |
+| [Empty lookup pauses](docs/operators.md#adaptive-output-and-recovery) | Set `empty_pause_s` on a tool to pause repeated misses for one caller and workspace. Required evidence stays mandatory. |
+
+These options start disabled. Enable extra calls only on trusted, unmetered local routes. [Full upgrade guide](docs/release-0.10.md#upgrade) · [Example settings](agentrelay.example.toml)
+
 ## Dashboard
 
 With the worker running, open a second terminal and start the [read-only dashboard](docs/operators.md#activity-dashboard).
@@ -82,6 +105,16 @@ uv run agentrelay --config agentrelay.toml dashboard
 ```
 
 Open [the local dashboard](http://127.0.0.1:8766/). The page refreshes every 30 seconds. Keep the port private. The dashboard has no login and shows aggregate activity across all configured workspaces and owners.
+
+Select **Work only** to exclude tests. The [stage metrics](docs/operators.md#success-by-stage) answer three different questions.
+
+| Metric | What counts as success? |
+| --- | --- |
+| Retrieval | An MCP lookup returned nonempty evidence. |
+| Inference | A job with a model request produced a complete response, even if a later check failed. |
+| Verified answers | All recorded checks passed. Unchecked answers stay out of the denominator. |
+
+Open **Capacity** to see individual broker states. Use **MCP health** to distinguish empty results from timeouts and permission failures.
 
 ## Demos
 
@@ -97,9 +130,7 @@ With **Work only** selected, open **Errors** to find the five jobs still marked 
 
 ![The dark dashboard moves from workspace totals to timeout errors, successful retry routes and model latency percentiles.](docs/demo/dashboard-retries.gif)
 
-The overview and workspace table separate successful lookups, completed model responses and answers which passed recorded checks. An unchecked answer has no verification score. Open **Capacity** for individual broker status when monitoring is enabled.
-
-[Adaptive routing and recovery](docs/operators.md#adaptive-output-and-recovery) · [Broker health](docs/operators.md#broker-health) · [How to read reliability metrics](docs/operators.md#reliability-targets) · [Configure local recovery](docs/operators.md#local-recovery)
+[How to read reliability metrics](docs/operators.md#reliability-targets) · [Configure local recovery](docs/operators.md#local-recovery)
 
 ### Review code changes
 
@@ -165,11 +196,11 @@ For a first text task, choose a text-only workspace with `list_allowed_workspace
 
 | Task | Tools |
 | --- | --- |
-| [Check load and recent failures](docs/profiles.md#health-before-routing) | `list_inference_models` with a workspace. Inspect `gpu_admission` and `workspace_health`. |
-| Find a route | `recommend_delegation`, `list_allowed_workspaces`, `list_inference_models`, `check_inference_endpoint` |
+| [Check load and recent failures](docs/profiles.md#health-before-routing) | `list_inference_models` with a workspace. Inspect `broker_health`, `gpu_admission` and `workspace_health`. |
+| Find a route | Pass `category` and optional `complexity` to `recommend_delegation`. Check the model catalog with `check_inference_endpoint`. |
 | Choose a role and delegate | `list_agent_profiles`, `submit_profile_job` |
 | [Preview and use profile tools](docs/delegated-tools.md) | `list_available_tools`, `get_tool_permissions`, `request_tool_access`, `submit_tool_enabled_job` |
-| Check delegated calls | `get_mcp_health`, `get_job_tool_history`, `get_tool_usage_report` |
+| Check delegated calls | Inspect `empty_pause_until` in `get_mcp_health`. Verify required lookups with `get_job_tool_history` and review totals with `get_tool_usage_report`. |
 | Embed text or rank matches | `create_embeddings`, `semantic_search`, `find_similar_jobs` |
 | Inspect a temporary repository | `get_repository_grant`, then `submit_workspace_job` with `grant_id` |
 | Delegate a coding job | `submit_workspace_job`, `wait_for_job`, `get_job_patch` |
