@@ -1,9 +1,25 @@
-FROM python:3.13.18-alpine3.25@sha256:2dafa4c95926379dcc636436837cce19e084c7c42cf65f141e011529febca06e
-RUN apk upgrade --no-cache \
-    && apk add --no-cache poppler-utils \
-    && printf '%s\n' 'Pillow==13.0.0 --hash=sha256:a2a14cd73d5e6c927f644b0110ee81f59c4ef506259ec9183904747f2caacc81 --hash=sha256:08b826a9bf1265c76de04a42061d61ea6b109418b7826f28ff1ecdfaa26c5502' \
-       | python -m pip install --no-cache-dir --require-hashes --only-binary=:all: -r /dev/stdin \
+# syntax=docker/dockerfile:1
+FROM python:3.13.18-alpine3.25@sha256:2dafa4c95926379dcc636436837cce19e084c7c42cf65f141e011529febca06e AS base
+FROM base AS build
+# Pin the upstream GHSA-rr9w-vmjp-9cg9 fix until a patched stable wheel is available.
+RUN apk add --no-cache build-base libjpeg-turbo-dev zlib-dev \
+    && printf '%s\n' \
+        'setuptools==84.2.1 --hash=sha256:ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2' \
+        'pybind11==3.1.0 --hash=sha256:b8488090f8acffbcb6b5d6a85571a6827a0a2981ffb75e5a0b27b87c4a6b7dd0' \
+       | python -m pip install --no-cache-dir --require-hashes --only-binary=:all: -r /dev/stdin
+ADD --checksum=sha256:df52016021bf423b62e56a09d5feb303d3ff429c320df4b2dbe7dff6bff25e05 https://codeload.github.com/python-pillow/Pillow/tar.gz/f1d7ae17507a9131ee5f7599dd045a6ef4d40e08 /tmp/pillow.tar.gz
+RUN --network=none mkdir /source \
+    && tar -xzf /tmp/pillow.tar.gz --strip-components=1 -C /source \
+    && MAX_CONCURRENCY=4 python -m pip wheel --no-build-isolation --no-index --no-deps \
+       --wheel-dir=/wheels /source
+
+FROM base AS runtime
+RUN --mount=type=bind,from=build,source=/wheels,target=/wheels \
+    apk upgrade --no-cache \
+    && apk add --no-cache poppler-utils libjpeg-turbo zlib \
+    && python -m pip install --no-cache-dir --no-index --no-deps /wheels/pillow-*.whl \
     && python -m pip uninstall -y pip \
     && test -x /usr/bin/pdftotext
 USER 10001:10001
+RUN --network=none python -I -B -c 'from PIL import Image, ImageOps, features; assert features.check("jpg") and features.check("zlib")'
 ENTRYPOINT ["/usr/local/bin/python", "-I", "-B"]

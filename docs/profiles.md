@@ -55,6 +55,8 @@ daily_tokens = 250000
 
 Grant only intended [authenticated clients](service-operations.md#text-only-delegation) access to `general` and `can_submit`. Gateway users sharing credentials share the same identity. Grant different workspaces to separate trust groups. Omit `research_sources` to disable public search. Omit all `allow_` flags and `profile_sandbox` for text processing alone. All features start disabled. Plain `submit_text_completion` retains its tool-free behavior.
 
+The profile image uses Pillow for image normalization and Poppler's `pdftotext` for PDF extraction. See the [security update](release-0.10.md#profile-sandbox-security-update) for the temporary source pin. Rebuild the image when upgrading. The base image and Python build inputs use fixed hashes. Alpine packages receive repository security updates at build time, so record the resulting image ID on every build.
+
 Build on the worker host and copy the full second command's output into `profile_sandbox.image`.
 
 ```sh

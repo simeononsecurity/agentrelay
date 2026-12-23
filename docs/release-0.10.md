@@ -11,6 +11,10 @@ Find out whether a failed job stopped at retrieval, inference or verification. T
 | [Empty lookups](operators.md#adaptive-output-and-recovery) | Pause an alias after three consecutive empty work results in ten minutes for one caller and workspace. Required evidence stays mandatory. |
 | [Dashboard](operators.md#success-by-stage) | Compare retrieval, inference and verified answers across workspaces. Filter production work separately from tests. |
 
+## Profile sandbox security update
+
+Rebuild the optional [profile sandbox](profiles.md) and update its pinned image ID. The build uses the [upstream Pillow fix](https://github.com/python-pillow/Pillow/commit/f1d7ae17507a9131ee5f7599dd045a6ef4d40e08) for [CVE-2026-137940](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9). The affected ImageMath operations are unused by AgentRelay. The build pins a development revision pending a patched stable wheel. Compilation runs offline in a separate build stage.
+
 ## Upgrade
 
 1. Drain the queue and back up configuration and state. Version 0.9.0 uses the same database schema.
