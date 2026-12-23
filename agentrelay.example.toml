@@ -14,9 +14,14 @@ priority = 10
 # Optional. Allow dynamic per-call timeouts between the base and ceiling.
 # timeout_s = 60
 # adaptive_timeout_s = 240
+# vision_load_s = 30
+# max_output_tokens = 2048
+# adaptive_output_tokens = 4096
+# broker_health_urls = { primary = "http://127.0.0.1:8080/health" }
 
 [endpoints.local.models."local-coder"]
 context_tokens = 65536
+# preferred_for = "complex"
 # Enable only after verifying image inference. See docs/profiles.md#vision.
 # vision = true
 # Optional USD microdollars per million tokens. Omit unknown rates.
@@ -32,6 +37,7 @@ priority = 20
 
 [endpoints.alternate.models."alternate-coder"]
 context_tokens = 32768
+# preferred_for = "simple"
 
 # For HTTPS endpoints with authentication, set key_env = "PROVIDER_API_KEY"
 # in the endpoint table and supply the variable to the worker.
@@ -59,6 +65,7 @@ context_tokens = 32768
 # adaptive_min_samples = 5
 # Enable only for trusted local, unmetered routes. See docs/operators.md.
 # local_recovery = ["local"]
+# retry_prepared_inputs = true
 # text_only = true
 # profiles = ["critic"]
 # session_turns = 4

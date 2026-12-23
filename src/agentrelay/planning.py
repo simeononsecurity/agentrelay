@@ -5,11 +5,12 @@ from dataclasses import dataclass
 
 from pydantic import BaseModel
 
-from . import embeddings, profiles
+from . import brokers, embeddings, profiles
 from .admission import gpu_admission
 from .domain import Assignment, EvidenceSample, JobRequest, TaskClass, ToolRequest
 from .routing import route_health, select_route
 from .service import Relay
+from .tool_access import pause_until
 
 
 def task_class(settings, request: JobRequest) -> TaskClass:
@@ -101,6 +102,7 @@ def performance(store, workspace, owner, category):
 
 
 class Recommendation(BaseModel):
+    complexity: str | None = None
     workspace: str
     profile: str | None
     endpoint: str
@@ -115,8 +117,11 @@ class Recommendation(BaseModel):
     reference_cost_micros: int | None
 
 
-def recommend(relay: Relay, owners, category: TaskClass, profile, tool, inputs, outputs):
+def recommend(
+    relay: Relay, owners, category: TaskClass, profile, tool, inputs, outputs, complexity=None
+):
     settings = relay.settings
+    unavailable = brokers.unavailable(brokers.snapshot(settings, relay.store.directory))
     load = relay.store.running_load()
     active = Counter(e for e, _ in load)
     pools = Counter(settings.endpoints[e].pool for e, _ in load if e in settings.endpoints)
@@ -142,7 +147,11 @@ def recommend(relay: Relay, owners, category: TaskClass, profile, tool, inputs, 
             for p in options
             if (not profile or p.name == profile)
             and (
-                any(not tool or t.name == tool for t in p.mcp_tools)
+                any(
+                    (not tool or t.name == tool)
+                    and not pause_until(relay.store, settings, name, t.name, owner)
+                    for t in p.mcp_tools
+                )
                 if category == "tools"
                 else p.role in roles.get(category, ()) and (category != "research" or p.sources)
             )
@@ -154,6 +163,7 @@ def recommend(relay: Relay, owners, category: TaskClass, profile, tool, inputs, 
             workspace=name,
             mode="complete" if ws.text_only else "inspect",
             task="estimate",
+            complexity=complexity,
             assignment=Assignment(
                 profile=selected, mcp=ToolRequest() if category == "tools" else None
             )
@@ -189,6 +199,7 @@ def recommend(relay: Relay, owners, category: TaskClass, profile, tool, inputs, 
                 settings.pools,
                 {},
                 0,
+                unavailable=unavailable,
                 health=health,
                 performance=stats,
                 min_samples=minimum,
@@ -234,6 +245,7 @@ def recommend(relay: Relay, owners, category: TaskClass, profile, tool, inputs, 
                 profile=selected,
                 endpoint=r.endpoint,
                 model=r.model,
+                complexity=choice.decision.complexity,
                 reason=choice.decision.reason,
                 availability=availability,
                 samples=samples,

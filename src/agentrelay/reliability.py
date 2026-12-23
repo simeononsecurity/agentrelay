@@ -2,6 +2,7 @@
 
 import json
 import math
+import re
 
 from .admission import capacity_hint, gpu_admission
 from .domain import JobRequest, RelayError
@@ -80,14 +81,69 @@ def splittable(request, route, workspace):
     )
 
 
-def duration(route, tokens, expected, throughput=None):
+def complexity(request):
+    if request.mode != "complete" or (
+        request.assignment
+        and (
+            request.assignment.mcp
+            or request.assignment.image_base64
+            or request.assignment.public_query
+            or request.assignment.parent_job_id
+            or request.assignment.values
+        )
+    ):
+        return "complex"
+    if request.complexity:
+        return request.complexity
+    task = request.task.lower()
+    if len(task) > 800 or re.search(
+        r"\b(code|debug|security|risk|architect\w*|implement\w*|"
+        r"audit|vulnerab\w*|analy[sz]e|diagnose|reason|compare|design|"
+        r"legal|medical|financial|fix|patch|sql|python|refactor|then|recommend|explain)\b",
+        task,
+    ):
+        return "complex"
+    return (
+        "simple"
+        if re.match(
+            r"^(?:please )?(?:classify|categorize|extract|summari[sz]e|"
+            r"proofread|reformat|label|tag|sort|simple review)\b",
+            task.strip(),
+        )
+        else "complex"
+    )
+
+
+def prepared_retry(request, route, workspace):
+    a = request.assignment
+    return (
+        workspace
+        and workspace.retry_prepared_inputs
+        and a
+        and (a.image_base64 or a.mcp)
+        and not a.parent_job_id
+        and request.mode == "complete"
+        and not a.public_query
+        and not a.pdf_base64
+        and local(request.model_copy(update={"assignment": None}), route, workspace)
+    )
+
+
+def duration(route, tokens, expected, throughput=None, *, image_chars=0):
     config = route.config
     if not config.adaptive_timeout_s:
         return config.timeout_s
     state = gpu_admission(config.gpu_admission)
-    _, delay = capacity_hint(config.gpu_admission)
+    hint, delay = capacity_hint(config.gpu_admission)
+    if state == "unknown":
+        state = hint
     if state in ("busy", "unleased"):
         delay = max(delay, 60 if state == "busy" else 30)
+    if image_chars:
+        # Encoded size is a bounded proxy for preprocessing, not a pixel count.
+        if state != "resident":
+            delay = max(delay, config.vision_load_s)
+        delay += 10 + min(60, math.ceil(image_chars * 3 / 4 / 32768))
     # History measures a whole successful job. Use a generous floor for prompt processing.
     generation = min(1024, config.max_output_tokens) / throughput if throughput else 0
     predicted = max(config.timeout_s, (expected or 0) * 1.5, generation)

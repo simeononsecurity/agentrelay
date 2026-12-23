@@ -177,6 +177,10 @@ def snapshot(settings, postgres, days=7, purpose="all", workspace="", *, now=Non
                 rows = tool_access.health_rows(
                     conn, name, start, end, operator=True, purpose=purpose
                 )
+                for row in rows:
+                    for target in (total, counts):
+                        target["retrievals"] += row[3]
+                        target["retrieved"] += row[3] if row[1] == "succeeded" else 0
                 tools.extend(
                     dict(workspace=name, **t.model_dump())
                     for t in tool_access.summarize_health(aliases, rows)

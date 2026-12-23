@@ -2,7 +2,16 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, computed_field, field_validator, model_validator
 
-from .config import ModelId, ModelPricing, Name, Overflow, SelectionMode, Source, StrictModel
+from .config import (
+    Complexity,
+    ModelId,
+    ModelPricing,
+    Name,
+    Overflow,
+    SelectionMode,
+    Source,
+    StrictModel,
+)
 
 Mode = Literal["inspect", "propose", "complete", "combine"]
 Runner = Literal["builtin", "opencode"]
@@ -25,9 +34,15 @@ FailureKind = Literal[
 ]
 Comparison = Literal["passed_both", "regression", "fails_on_both", "fixed", "inconclusive"]
 RouteState = Literal[
-    "available", "credential_missing", "capacity", "shared_pool_capacity", "cooldown"
+    "available",
+    "credential_missing",
+    "capacity",
+    "shared_pool_capacity",
+    "cooldown",
+    "broker_unavailable",
 ]
 RouteReason = Literal[
+    "task_complexity",
     "endpoint_pinned",
     "only_available",
     "configured_priority",
@@ -95,6 +110,7 @@ class JobRequest(StrictModel):
     orchestrator: Orchestrator | None = Field(default=None, exclude_if=lambda v: v is None)
     assignment: Assignment | None = Field(default=None, exclude_if=lambda v: v is None)
     grant_id: JobId | None = Field(default=None, exclude_if=lambda v: v is None)
+    complexity: Complexity | None = Field(default=None, exclude_if=lambda v: v is None)
     task: Task
     purpose: Purpose = "work"
     runner: Runner = "builtin"
@@ -231,6 +247,10 @@ class Retry(BaseModel):
 
 
 class RouteDecision(BaseModel):
+    complexity: Complexity | None = None
+    output_limit: int | None = None
+    continuations: int = 0
+    inference_completed: bool | None = None
     retry: Retry | None = None
     retry_started_at: float | None = None
     estimated_input_tokens: int | None = None
@@ -353,6 +373,10 @@ class ModelHealth(BaseModel):
 
 
 class RouteInfo(BaseModel):
+    preferred_for: Complexity | None = None
+    broker_health: dict[Name, Literal["ready", "busy", "down", "unknown"]] = Field(
+        default_factory=dict
+    )
     embedding_dimensions: int | None = None
     vision: bool = False
     gpu_admission: Admission = "unknown"

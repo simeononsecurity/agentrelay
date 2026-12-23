@@ -54,6 +54,16 @@ function overview(m) {
     return box;
   }));
   const done=m.succeeded+m.failed;
+  const stages=[
+    ["Retrieval",m.retrieved,m.retrievals],
+    ["Inference",m.inferred,m.inference_jobs],
+    ["Verified answers",m.verified,m.checked]
+  ];
+  $("stages").replaceChildren(...stages.map(([label,n,d])=>{
+    const item=el("div");
+    item.append(el("small",label),el("strong",pct(n||0,d)),el("small",fmt(n)+" / "+fmt(d)));
+    return item;
+  }));
   const targets=[
     ["First attempt",m.first,done,95],
     ["Eventual",m.succeeded,done,99],
@@ -155,12 +165,15 @@ function table() {
   let headers;
   if (active<2) {
     headers=[active?"Model":"Workspace","Jobs","Successful","Failed","Success rate","Running","Queued","Avg. run","Tokens"];
+    if (!active) headers.push("Retrieval","Inference","Verified answers");
     for (const m of (active?data.models:data.spaces).slice().sort(byJobs)) {
       const title=el("span",m.name);
       if (active) title.append(el("small",m.endpoint));
       const badge=rate(m)==="N/A"?"N/A":el("span",rate(m),"rate"+(m.failed?" low":""));
       rows.push([title,fmt(m.jobs),fmt(m.succeeded),el("span",fmt(m.failed),m.failed?"failed":""),badge,
         fmt(m.running),fmt(m.queued),m.timed?(m.seconds/m.timed).toFixed(1)+"s":"N/A",m.tokens||m.known?fmt(m.tokens):"N/A"]);
+      if (!active) rows.at(-1).push(pct(m.retrieved||0,m.retrievals),
+        pct(m.inferred||0,m.inference_jobs),pct(m.verified||0,m.checked));
     }
   } else if (active===2) {
     headers=["Cause","Workspace","Model","Task","Failures","Share","Trend · UTC"];
@@ -189,10 +202,11 @@ function table() {
       ...[m.p50,m.p95,m.p99].map(n=>n==null?"N/A":fmt(n)+" ms")]);
   }
   if (active===6) {
-    headers=["Model","Endpoint","Workspace","Selection","Last hour","Free slots","GPU lease","Queued","Est. wait"];
+    headers=["Model","Endpoint","Workspace","Selection","Last hour","Free slots","GPU lease","Broker health","Queued","Est. wait"];
     for (const m of data.capacity) rows.push([m.model,m.endpoint,m.workspace,m.selection,
       m.age_s==null?"Unknown":m.latest+" · "+fmt(m.age_s)+"s ago",fmt(m.available),
-      m.admission,fmt(m.queued),m.wait==null?"N/A":fmt(m.wait)+"s"]);
+      m.admission,Object.entries(m.brokers||{}).map(([k,v])=>k+" · "+v).join(", ")||"Off",
+      fmt(m.queued),m.wait==null?"N/A":fmt(m.wait)+"s"]);
   }
   if ([7,9,10].includes(active)) {
     headers=[active===7?"Selection":active===9?"Client":"Task","Finished","First attempt","Eventual",

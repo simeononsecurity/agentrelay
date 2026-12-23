@@ -24,6 +24,13 @@ class ProviderError(RelayError):
         self.status = status
 
 
+class OutputLimit(ProviderError):
+    def __init__(self, partial, counts):
+        super().__init__("endpoint stopped before completion; check output limits or policy")
+        self.partial = partial
+        self.counts = counts
+
+
 @dataclass(frozen=True)
 class ToolCall:
     id: str
@@ -38,6 +45,7 @@ class Turn:
     assistant: dict[str, Any]
     input_tokens: int | None
     output_tokens: int | None
+    clean_stop: bool = True
 
 
 def token_count(value: Any) -> int | None:
@@ -421,7 +429,34 @@ class Provider:
         if choice["finish_reason"] == "content_filter":
             raise ProviderError("endpoint blocked generation by policy")
         if choice["finish_reason"] == "length":
-            raise ProviderError("endpoint stopped before completion; check output limits or policy")
+            message = choice.get("message")
+            if not isinstance(message, dict):
+                raise ValueError
+            usage = result.get("usage") or {}
+            content = message.get("content")
+            partial = None
+            if (
+                (
+                    "content" in message
+                    or message.get("reasoning_content")
+                    or message.get("reasoning")
+                )
+                and not message.get("tool_calls")
+                and not message.get("function_call")
+                and not message.get("refusal")
+                and message.get("role", "assistant") == "assistant"
+                and (content is None or isinstance(content, str))
+                and len(content or "") <= 40000
+            ):
+                partial = content or ""
+                partial.encode("utf-8")
+            raise OutputLimit(
+                partial,
+                (
+                    token_count(usage.get("prompt_tokens")),
+                    token_count(usage.get("completion_tokens")),
+                ),
+            )
         message = choice["message"]
         raw_calls = message.get("tool_calls") or []
         calls = []
@@ -448,6 +483,9 @@ class Provider:
             assistant,
             token_count(usage.get("prompt_tokens")),
             token_count(usage.get("completion_tokens")),
+            choice["finish_reason"] == "stop"
+            and not message.get("refusal")
+            and not message.get("function_call"),
         )
 
     @staticmethod

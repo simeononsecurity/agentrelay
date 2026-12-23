@@ -15,6 +15,7 @@ Name = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_-]{0,62}$")]
 ArgumentName = Annotated[str, Field(pattern=r"^[a-zA-Z_][a-zA-Z0-9_.-]{0,127}$")]
 ModelId = Annotated[str, Field(min_length=1, max_length=160)]
 EnvName = Annotated[str, Field(pattern=r"^[A-Z_][A-Z0-9_]*$")]
+Complexity = Literal["simple", "complex"]
 SelectionMode = Literal["auto", "explicit", "overflow"]
 CheckArgument = Annotated[str, Field(min_length=1, max_length=2048)]
 PROTECTED_CHECK_DIRECTORY = "/opt/agentrelay-checks"
@@ -43,6 +44,7 @@ class ModelPricing(TokenRates):
 
 
 class ModelConfig(ModelPricing):
+    preferred_for: Complexity | None = None
     embedding_dimensions: int | None = Field(default=None, ge=1, le=8192)
     vision: bool = False
     guidance: str | None = Field(default=None, min_length=1, max_length=400)
@@ -76,6 +78,11 @@ class GpuAdmission(StrictModel):
 
 
 class Endpoint(StrictModel):
+    broker_health_urls: dict[Name, Annotated[str, Field(max_length=2048)]] = Field(
+        default_factory=dict, max_length=16
+    )
+    adaptive_output_tokens: int | None = Field(default=None, ge=128, le=32768)
+    vision_load_s: int = Field(default=30, ge=0, le=300)
     unix_socket: str | None = Field(default=None, min_length=1, max_length=512)
     gpu_admission: GpuAdmission | None = None
     base_url: str = Field(max_length=2048)
@@ -96,6 +103,33 @@ class Endpoint(StrictModel):
 
     @model_validator(mode="after")
     def check_url(self) -> "Endpoint":
+        for address in self.broker_health_urls.values():
+            probe = urlsplit(address)
+            if (
+                not probe.hostname
+                or probe.scheme not in ("http", "https")
+                or "@" in probe.netloc
+                or probe.query
+                or probe.fragment
+                or any(ord(c) <= 32 or c == "\\" for c in address)
+                or (
+                    probe.scheme == "http"
+                    and probe.hostname not in ("localhost", "127.0.0.1", "::1")
+                    and not self.allow_insecure_http
+                )
+            ):
+                raise ValueError(
+                    "use a static HTTP(S) health URL without credentials, query or fragment"
+                )
+            _ = probe.port
+        if self.adaptive_output_tokens and (
+            self.adaptive_output_tokens < self.max_output_tokens
+            or self.protocol != "openai"
+            or self.selection != "auto"
+        ):
+            raise ValueError(
+                "adaptive output requires auto OpenAI and ceiling >= max_output_tokens"
+            )
         if self.adaptive_timeout_s is not None and self.adaptive_timeout_s < self.timeout_s:
             raise ValueError("adaptive timeout ceiling must cover timeout_s")
         if self.unix_socket and (
@@ -271,6 +305,7 @@ class MCPServer(StrictModel):
 
 
 class MCPTool(StrictModel):
+    empty_pause_s: int | None = Field(default=None, ge=10, le=3600)
     server: Name
     name: str = Field(pattern=r"^[a-zA-Z0-9_.-]{1,128}$")
     description: str = Field(min_length=1, max_length=320)
@@ -307,6 +342,7 @@ class ProviderBackoff(StrictModel):
 
 
 class Workspace(StrictModel):
+    retry_prepared_inputs: bool = False
     adaptive_min_samples: int = Field(default=5, ge=3, le=100)
     local_recovery: list[Name] = Field(default_factory=list, max_length=32)
     mcp: MCPPolicy | None = None
@@ -634,11 +670,19 @@ class Settings(StrictModel):
             if server["unix_socket"] is None:
                 del server["unix_socket"]
         for tool in policy.get("mcp_tools", {}).values():
+            if tool["empty_pause_s"] is None:
+                del tool["empty_pause_s"]
             if not tool["url_hosts"]:
                 del tool["url_hosts"]
         if policy["sandbox"] is None:
             del policy["sandbox"]
         for endpoint in policy["endpoints"].values():
+            if not endpoint["broker_health_urls"]:
+                del endpoint["broker_health_urls"]
+            if endpoint["adaptive_output_tokens"] is None:
+                del endpoint["adaptive_output_tokens"]
+            if endpoint["vision_load_s"] == 30:
+                del endpoint["vision_load_s"]
             if endpoint["adaptive_timeout_s"] is None:
                 del endpoint["adaptive_timeout_s"]
             if endpoint["gpu_admission"] and endpoint["gpu_admission"]["capacity_file"] is None:
@@ -652,6 +696,8 @@ class Settings(StrictModel):
             if not endpoint["openai_stream_usage"]:
                 del endpoint["openai_stream_usage"]
             for model in endpoint["models"].values():
+                if not model["preferred_for"]:
+                    del model["preferred_for"]
                 if model["embedding_dimensions"] is None:
                     del model["embedding_dimensions"]
                 if not model["vision"]:
@@ -665,6 +711,8 @@ class Settings(StrictModel):
         for workspace in policy["workspaces"].values():
             if workspace["adaptive_min_samples"] == 5:
                 del workspace["adaptive_min_samples"]
+            if not workspace["retry_prepared_inputs"]:
+                del workspace["retry_prepared_inputs"]
             if not workspace["local_recovery"]:
                 del workspace["local_recovery"]
             for key in (

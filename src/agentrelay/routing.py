@@ -1,6 +1,7 @@
 from collections.abc import Mapping
 from typing import NamedTuple
 
+from . import brokers
 from .admission import gpu_admission
 from .config import Pool, ProviderBackoff, Settings
 from .domain import (
@@ -13,6 +14,7 @@ from .domain import (
     RouteReason,
     RouteState,
 )
+from .reliability import complexity
 from .service import Route
 from .store import Store
 
@@ -116,7 +118,10 @@ def catalog_health(
         name: gpu_admission(settings.endpoints[name].gpu_admission)
         for name in {row.endpoint for row in routes}
     }
+    states = brokers.snapshot(settings, store.directory)
+    unavailable = brokers.unavailable(states)
     for row in routes:
+        row.broker_health = states.get(row.endpoint, {})
         row.gpu_admission = admissions[row.endpoint]
         row.active = active[row.endpoint]
         if row.pool:
@@ -154,7 +159,7 @@ def catalog_health(
                 metrics.advice = "scheduler_only"
             elif not row.credential_ready:
                 metrics.advice = "missing_credential"
-            elif row.gpu_admission == "busy" or key in health.paused:
+            elif row.endpoint in unavailable or row.gpu_admission == "busy" or key in health.paused:
                 metrics.advice = "avoid"
             elif row.active >= row.capacity or (
                 row.pool_active is not None and row.pool_active >= row.pool_capacity
@@ -202,6 +207,7 @@ def select_route(
     overflow: list[Route] | None = None,
     health: Health | None = None,
     performance: Mapping | None = None,
+    unavailable: set[str] | None = None,
 ) -> Selection:
     groups: dict[str, list[Route]] = {}
     for route in routes:
@@ -223,6 +229,8 @@ def select_route(
         state: RouteState = "available"
         if not credential_ready:
             state = "credential_missing"
+        elif unavailable and name in unavailable:
+            state = "broker_unavailable"
         elif active >= config.capacity:
             state = "capacity"
         elif pool_active is not None and pool_capacity is not None and pool_active >= pool_capacity:
@@ -274,7 +282,14 @@ def select_route(
         # on one dedicated endpoint. Never retry a failure on another model.
         slot = occupied.get(overflow[0].endpoint, 0) % len(overflow)
         extra = select_route(
-            request, [overflow[slot]], occupied, occupied_pools, pools, cooldown_until, now
+            request,
+            [overflow[slot]],
+            occupied,
+            occupied_pools,
+            pools,
+            cooldown_until,
+            now,
+            unavailable=unavailable,
         )
         if extra.route and extra.decision:
             extra.decision.reason = "capacity_overflow"
@@ -324,6 +339,31 @@ def select_route(
             chosen, first = ready[0]
         if ready:
             available = ready
+    level = complexity(request)
+    if (
+        request.purpose == "work"
+        and not request.evaluation
+        and not request.endpoint
+        and not request.model
+        and evidence is None
+        and not adaptive_reason
+    ):
+        preferred = [
+            (r, c)
+            for r, c in available
+            if r.model_config.preferred_for == level
+            and r.config.selection == "auto"
+            and not (
+                r.model_config.input_micros_per_million or r.model_config.output_micros_per_million
+            )
+            and not (
+                health and (r.endpoint in health.busy or (r.endpoint, r.model) in health.paused)
+            )
+        ]
+        if preferred:
+            available = preferred
+            chosen, first = preferred[0]
+            adaptive_reason = "task_complexity"
     compared: list[EvidenceSample] = []
     top = [pair for pair in available if pair[1].priority == first.priority]
     if evidence is not None and len(top) > 1:
@@ -441,6 +481,7 @@ def select_route(
     return Selection(
         chosen,
         RouteDecision(
+            complexity=level,
             pricing=chosen.model_config.pricing(),
             expected_run_s=expected,
             reason=reason,

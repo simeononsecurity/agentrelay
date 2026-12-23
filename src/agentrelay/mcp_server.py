@@ -9,7 +9,7 @@ from pydantic import Field
 
 from . import __version__, grants, profiles, tool_access
 from .batches import BatchId, BatchItem, BatchReport, BatchRequest, BatchService
-from .config import ModelId, Name
+from .config import Complexity, ModelId, Name
 from .controls import BudgetStatus, budget_status
 from .delegation import (
     DelegationReport,
@@ -200,7 +200,8 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         limit: Annotated[int, Field(ge=1, le=100)] = 50,
         workspace: Name | None = None,
     ) -> list[RouteInfo]:
-        """Check workspace_health and gpu_admission before routing. Avoid busy or failing routes.
+        """Check workspace_health, broker_health and gpu_admission before routing.
+        Prefer matching preferred_for on healthy models. Broker checks require one ready alias.
 
         Prefer proven alternatives or leave both pins unset. Unknown is not ready evidence.
         Recent samples measure provider availability, not answer quality. Pins override advice.
@@ -273,22 +274,28 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         tool: Name | None = None,
         input_tokens: Annotated[int, Field(ge=0, le=10_000_000)] | None = None,
         output_tokens: Annotated[int, Field(ge=0, le=10_000_000)] | None = None,
+        complexity: Complexity | None = None,
     ) -> list[Recommendation]:
         """Suggest approved automatic routes. No inference. Supply both token counts for USD
         microdollar estimates. Null means unknown. Verify project identity before submission.
         For tools, pass category=tools and an alias. For reviewer, document or analyst,
-        pass category=reasoning and the explicit profile. Recommendations reserve no capacity.
+        pass category=reasoning and the explicit profile. Supply complexity for simple
+        extraction or complex reasoning. Recommendations reserve no capacity.
         """
         client = authorize(
             "recommend_delegation", workspace=workspace, scoped=workspace is not None
         )
         names = client.workspaces if client else relay.settings.workspaces.keys()
         owners = {w: owner_for(client, w) for w in names if not workspace or workspace == w}
-        return recommend(relay, owners, category, profile, tool, input_tokens, output_tokens)
+        return recommend(
+            relay, owners, category, profile, tool, input_tokens, output_tokens, complexity
+        )
 
     @register("get_mcp_health", READ_LOCAL)
     def get_mcp_health(workspace: Name, days: ReportDays = 1) -> list[tool_access.ToolHealth]:
-        """Read observed downstream lookup outcomes and latency. Zero calls means unknown."""
+        """Read lookup outcomes and latency. Zero calls means unknown.
+        empty_pause_until is a UTC Unix timestamp for a temporary empty-result pause.
+        """
         client = authorize("get_mcp_health", workspace=workspace, scoped=True)
         ws = relay.settings.workspaces.get(workspace)
         if not ws or not ws.mcp:
@@ -299,7 +306,12 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
             rows = tool_access.health_rows(
                 conn, workspace, now - days * 86400, now, owner_for(client, workspace)
             )
-        return tool_access.summarize_health(aliases, rows)
+        results = tool_access.summarize_health(aliases, rows)
+        for item in results:
+            item.empty_pause_until = tool_access.pause_until(
+                relay.store, relay.settings, workspace, item.tool, owner_for(client, workspace)
+            )
+        return results
 
     @register("check_inference_endpoint", READ_PROVIDER)
     async def probe_endpoint(endpoint: Name) -> ProbeInfo:
@@ -384,6 +396,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         purpose: Purpose = "work",
         orchestrator: Orchestrator | None = None,
         assignment: Assignment | None = None,
+        complexity: Complexity | None = None,
     ) -> JobDetail:
         """Inspect or propose a patch. Temporary workspaces require grant_id and inspect mode.
 
@@ -394,6 +407,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         return await relay.submit(
             JobRequest(
                 task=task,
+                complexity=complexity,
                 workspace=workspace,
                 mode=mode,
                 runner=runner,
@@ -467,6 +481,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         model: ModelId | None = None,
         purpose: Purpose = "work",
         orchestrator: Orchestrator | None = None,
+        complexity: Complexity | None = None,
     ) -> JobDetail:
         """Run a profile with assignment.mcp. List tools first. Use only approved inputs.
 
@@ -476,7 +491,15 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         if assignment.mcp is None:
             raise RelayError("supply assignment.mcp for a tool-enabled job")
         return await submit_profile_job(
-            workspace, task, assignment, request_id, endpoint, model, purpose, orchestrator
+            workspace,
+            task,
+            assignment,
+            request_id,
+            endpoint,
+            model,
+            purpose,
+            orchestrator,
+            complexity,
         )
 
     @register("submit_profile_job", QUEUE_JOB)
@@ -489,6 +512,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         model: ModelId | None = None,
         purpose: Purpose = "work",
         orchestrator: Orchestrator | None = None,
+        complexity: Complexity | None = None,
     ) -> JobDetail:
         """Run a listed profile. Supply assignment.profile and the role's input.
 
@@ -504,6 +528,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         return await relay.submit(
             JobRequest(
                 task=task,
+                complexity=complexity,
                 mode="complete",
                 workspace=workspace,
                 assignment=assignment,
@@ -603,6 +628,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         workspace: Name | None = None,
         purpose: Purpose = "work",
         orchestrator: Orchestrator | None = None,
+        complexity: Complexity | None = None,
     ) -> JobDetail:
         """Delegate sanitized reasoning or source review with no files, shell, network or tools.
 
@@ -628,6 +654,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         return await relay.submit(
             JobRequest(
                 task=task,
+                complexity=complexity,
                 mode="complete",
                 workspace=workspace,
                 purpose=purpose_for(request_id, purpose),

@@ -43,6 +43,7 @@ class ToolUsage(BaseModel):
 
 
 class ToolHealth(BaseModel):
+    empty_pause_until: float | None = None
     tool: str
     calls: int
     succeeded: int
@@ -50,6 +51,34 @@ class ToolHealth(BaseModel):
     latest_at: float | None
     latest_issue: str | None
     issues: dict[str, int]
+
+
+def pause_until(store, settings, workspace, alias, owner):
+    pause = settings.mcp_tools[alias].empty_pause_s
+    if not pause:
+        return None
+    with store.connect() as conn:
+        now = store.database_now(conn)
+        rows = conn.execute(
+            """
+            SELECT a.occurred_at,a.issue FROM remote_audit a JOIN jobs j ON a.target=j.id
+            WHERE j.workspace=? AND j.owner IS NOT DISTINCT FROM ?
+            AND a.client_id='worker' AND a.action=? AND a.outcome IN ('failed','succeeded')
+            AND json_extract(j.request, '$.purpose')='work'
+            AND json_extract(j.request, '$.evaluation') IS NULL
+            AND a.occurred_at BETWEEN ? AND ?
+            ORDER BY a.occurred_at DESC,a.id DESC LIMIT 3
+        """,
+            (workspace, owner, "mcp." + alias, now - pause - 600, now),
+        ).fetchall()
+    if (
+        len(rows) == 3
+        and all(r[1] == "empty" for r in rows)
+        and rows[0][0] - rows[-1][0] <= 600
+        and rows[0][0] + pause > now
+    ):
+        return rows[0][0] + pause
+    return None
 
 
 def health_rows(conn, workspace, start, end, owner=None, *, operator=False, purpose="all"):
@@ -367,6 +396,7 @@ class JobTools:
     def __init__(self, settings: Settings, store: Store, job_id: str, request: JobRequest):
         self.settings, self.store, self.job_id = settings, store, job_id
         self.workspace = request.workspace
+        self.work = request.purpose == "work" and not request.evaluation
         self.policy = settings.workspaces[self.workspace].mcp
         self.req = request.assignment.mcp
         self.available = {
@@ -442,6 +472,15 @@ class JobTools:
         self.available.pop(name)
         self.remaining -= 1
         tool = self.settings.mcp_tools[name]
+        if self.work and tool.empty_pause_s:
+            with self.store.connect() as conn:
+                owner = conn.execute(
+                    "SELECT owner FROM jobs WHERE id=?", (self.job_id,)
+                ).fetchone()[0]
+            if pause_until(self.store, self.settings, self.workspace, name, owner):
+                self.event(name, "blocked", issue="empty_pause")
+                self.last_issue = "empty"
+                return "Lookup paused after repeated empty results. Report missing evidence.", True
         server = self.settings.mcp_servers[tool.server]
         started = time.monotonic()
         outcome = "failed"

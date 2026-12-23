@@ -2,14 +2,19 @@
 
 import math
 from collections import Counter, defaultdict
+from pathlib import Path
 from typing import get_args
 
+from . import brokers
 from .admission import gpu_admission
 from .domain import FailureKind, Orchestrator, RouteReason, TaskClass
 
 SCOPE = """
 WITH facts AS (
     SELECT workspace,endpoint,model,status,routing,
+        CAST(json_extract(usage, '$.requests') AS INTEGER) AS requests,
+        CASE WHEN json_array_length(checks)+json_array_length(protected_checks)>0
+             THEN 1 ELSE 0 END AS checked,
         CAST(FLOOR((submitted_at-?)/?) AS INTEGER) AS bucket,
         CASE WHEN json_extract(request, '$.evaluation') IS NOT NULL
               OR json_extract(request, '$.purpose')='test' THEN 'test'
@@ -46,7 +51,12 @@ SELECT workspace,endpoint,model,status,cause,caller,bucket,pinned,
     CASE WHEN json_extract(routing, '$.retry_started_at') IS NULL THEN 0 ELSE 1 END,
     CAST(json_extract(routing, '$.required_count') AS INTEGER),
     CAST(json_extract(routing, '$.verified_count') AS INTEGER),
-    COUNT(*)
+    COUNT(*),
+    SUM(CASE WHEN requests>0 THEN 1 ELSE 0 END),
+    SUM(CASE WHEN requests>0 AND (status='succeeded' OR checked=1
+        OR CAST(json_extract(routing, '$.inference_completed') AS TEXT) IN ('1','true'))
+        THEN 1 ELSE 0 END),
+    SUM(checked)
 FROM selected
 GROUP BY 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17
 """
@@ -107,6 +117,9 @@ def breakdown(conn, args, spaces, series, total):
             required,
             verified,
             n,
+            attempted,
+            completed,
+            checked,
         ) = row
         if w not in spaces or status not in ("failed", "succeeded"):
             continue
@@ -126,6 +139,13 @@ def breakdown(conn, args, spaces, series, total):
             different=n * int(assessment == "different"),
         )
         summary[status] = n
+        for counts in (total, spaces[w]):
+            counts.update(
+                inference_jobs=attempted,
+                inferred=completed,
+                checked=checked,
+                verified=checked if ok else 0,
+            )
         if required:
             summary["mandatory"] = n
             summary["enforced"] = n * int(not ok or verified == required)
@@ -187,6 +207,8 @@ def breakdown(conn, args, spaces, series, total):
 
 
 def capacity(conn, settings, spaces, end):
+    states = brokers.snapshot(settings, Path(settings.state_dir))
+    unavailable = brokers.unavailable(states)
     active = Counter()
     queued = Counter()
     running = Counter()
@@ -262,7 +284,7 @@ def capacity(conn, settings, spaces, end):
                 )
                 wait = (
                     None
-                    if run is None or state == "busy"
+                    if run is None or state == "busy" or e in unavailable
                     else round(run * math.ceil(max(0, queued[w] + 1 - idle) / slots), 1)
                 )
                 outcome, age = recent.get((w, e, model), ("unknown", None))
@@ -274,7 +296,8 @@ def capacity(conn, settings, spaces, end):
                         endpoint=e,
                         model=model,
                         selection=cfg.selection,
-                        available=idle if state != "busy" else 0,
+                        available=idle if state != "busy" and e not in unavailable else 0,
+                        brokers=states.get(e, {}),
                         admission=state,
                         queued=queued[w],
                         wait=wait,

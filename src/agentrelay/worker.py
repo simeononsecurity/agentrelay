@@ -12,7 +12,7 @@ from uuid import uuid4
 import httpx
 from pydantic import ValidationError
 
-from . import embeddings, grants, profiles, reliability, tool_access
+from . import brokers, embeddings, grants, profiles, reliability, tool_access
 from .admission import gpu_admission
 from .combined import combine
 from .controls import BudgetExceeded, BudgetMeter
@@ -28,7 +28,7 @@ from .domain import (
 )
 from .evidence import case_key, samples
 from .planning import performance, task_class
-from .providers import Provider, ProviderError, ToolCall, endpoint_client
+from .providers import OutputLimit, Provider, ProviderError, ToolCall, endpoint_client
 from .routing import route_health, select_route
 from .sandbox import SandboxError, run_opencode
 from .service import Relay, Route
@@ -91,6 +91,18 @@ class Worker:
                     name: await stack.enter_async_context(endpoint_client(config, transport))
                     for name, config in self.settings.endpoints.items()
                 }
+                urls = {
+                    url
+                    for name, config in self.settings.endpoints.items()
+                    if self.settings.worker_endpoints is None
+                    or name in self.settings.worker_endpoints
+                    for url in config.broker_health_urls.values()
+                }
+                monitor = (
+                    asyncio.create_task(brokers.monitor(urls, self.store.directory, transport))
+                    if urls
+                    else None
+                )
                 try:
                     while not stop.is_set():
                         now = time.monotonic()
@@ -110,6 +122,8 @@ class Worker:
                             pass
                 finally:
                     tasks = [entry.task for entry in self.running.values()]
+                    if monitor:
+                        tasks.append(monitor)
                     for task in tasks:
                         if not task.cancelling():
                             task.cancel()
@@ -145,6 +159,7 @@ class Worker:
             config = self.settings.endpoints.get(endpoint)
             if config and config.pool:
                 occupied_pools[config.pool] += count
+        unavailable = brokers.unavailable(brokers.snapshot(self.settings, self.store.directory))
         health_by_owner = {}
         task_stats = {}
         for row in self.store.pending():
@@ -304,6 +319,7 @@ class Worker:
                             self.settings.pools,
                             self.cooldown_until,
                             time.monotonic(),
+                            unavailable=unavailable,
                             health=health,
                             performance=stats,
                             min_samples=workspace.adaptive_min_samples or 5,
@@ -318,6 +334,7 @@ class Worker:
                     self.settings.pools,
                     self.cooldown_until,
                     time.monotonic(),
+                    unavailable=unavailable,
                     evidence=measured,
                     min_samples=workspace.adaptive_min_samples
                     if adaptive
@@ -335,6 +352,15 @@ class Worker:
                         )
                     continue
                 if route is None:
+                    if (
+                        not self.store.distributed
+                        and routes
+                        and all(r.endpoint in unavailable for r in routes)
+                        and time.time() - row["submitted_at"] >= self.settings.max_runtime_s
+                    ):
+                        self.store.reject(
+                            job_id, "no healthy broker before dispatch deadline", kind="provider"
+                        )
                     continue
                 decision.task_class = category
                 decision.estimated_input_tokens = tokens
@@ -348,6 +374,9 @@ class Worker:
                         tokens,
                         history.runtime if history else None,
                         history.throughput if history else None,
+                        image_chars=len(request.assignment.image_base64 or "")
+                        if request.assignment
+                        else 0,
                     ),
                 )
                 decision.required_count = (
@@ -384,6 +413,7 @@ class Worker:
                             self.settings.pools,
                             self.cooldown_until,
                             time.monotonic(),
+                            unavailable=unavailable,
                             health=health,
                             performance=stats,
                             min_samples=workspace.adaptive_min_samples,
@@ -570,6 +600,8 @@ class Worker:
                             request, route, provider, snapshot, usage, job_id, decision
                         )
                         patch = await snapshot.patch() if snapshot else None
+                    if decision and usage.requests:
+                        decision.inference_completed = True
                 paths = sorted(snapshot.changes) if snapshot else []
         except asyncio.CancelledError:
             finish(
@@ -601,6 +633,7 @@ class Worker:
                 and not decision.retry
                 and not decision.segments
                 and usage.requests == 1
+                and self.settings.max_turns > 1
                 and reliability.local(request, route, workspace)
             ):
                 decision.retry = Retry(
@@ -733,12 +766,38 @@ class Worker:
                 else:
                     messages[-1]["content"][-1]["text"] += context
 
+        workspace = self.settings.workspaces.get(request.workspace)
+        ceiling = route.config.adaptive_output_tokens
+        adaptive = bool(
+            ceiling
+            and request.mode == "complete"
+            and not delegated
+            and reliability.local(request, route, workspace)
+            and not decision.retry
+        )
+
+        def set_limit(conversation, desired):
+            # The output allowance shares context with the entire conversation.
+            base = route.config.max_output_tokens
+            for limit in (desired, base):
+                provider.endpoint = provider.endpoint.model_copy(
+                    update={"max_output_tokens": limit}
+                )
+                if provider.fits(route.model, system, conversation, []):
+                    decision.output_limit = limit
+                    return
+            raise reliability.ContextLimit("request exceeds route context or byte budget")
+
         async def infer(conversation, specs):
             if not provider.fits(route.model, system, conversation, specs):
                 raise reliability.ContextLimit("request exceeds route context or byte budget")
             usage.requests += 1
             try:
                 turn = await provider.turn(route.model, system, conversation, specs)
+            except OutputLimit as error:
+                provider.settle_budget(error.counts)
+                record_usage(usage, error.counts)
+                raise
             except BudgetExceeded:
                 usage.requests -= 1
                 raise
@@ -771,6 +830,7 @@ class Worker:
                 lambda part: provider.fits(route.model, system, segment(part), []),
                 min(8, self.settings.max_turns - 1),
             )
+            adaptive = False
             decision.segments = len(parts)
             notes = []
             for part in parts:
@@ -790,6 +850,8 @@ class Worker:
         if delegated and not snapshot:
             turns = min(self.settings.max_turns, 2 * delegated.policy.max_calls + 2)
         for index in range(turns):
+            if usage.requests >= self.settings.max_turns:
+                raise RelayError("job reached its turn limit; submit a narrower task")
             if delegated:
                 tools = local_tools + delegated.specs() if index < turns - 1 else []
             if request.grant_id:
@@ -802,13 +864,82 @@ class Worker:
                         "content": "Final turn. Summarize verified findings and gaps.",
                     }
                 )
-            turn = await infer(messages, tools)
+            if adaptive:
+                base = route.config.max_output_tokens
+                desired = (
+                    min(base * 2, (ceiling + base) // 2)
+                    if decision.complexity == "complex"
+                    else base
+                )
+                set_limit(messages, desired)
+            prefix = ""
+            try:
+                turn = await infer(messages, tools)
+            except ProviderError as error:
+                if usage.requests != 1 or self.settings.max_turns < 2 or decision.retry:
+                    raise
+                if isinstance(error, OutputLimit) and adaptive and error.partial is not None:
+                    prefix = error.partial if error.partial.strip() else ""
+                    if prefix:
+                        messages.extend(
+                            [
+                                {"role": "assistant", "content": prefix},
+                                {
+                                    "role": "user",
+                                    "content": "Continue exactly where the answer stopped. "
+                                    "Supply only the missing suffix. Do not repeat text.",
+                                },
+                            ]
+                        )
+                    previous = decision.output_limit
+                    set_limit(messages, ceiling)
+                    if not prefix and decision.output_limit <= previous:
+                        raise
+                    if job_id in self.store.cancellation_ids():
+                        raise asyncio.CancelledError
+                    decision.continuations = 1
+                elif reliability.retry_cause(error) and reliability.prepared_retry(
+                    request, route, workspace
+                ):
+                    # Only retry inference. The sanitized image or bound evidence stays in memory.
+                    with self.store.connect() as conn:
+                        failed_at = self.store.database_now(conn)
+                    await asyncio.sleep(1)
+                    if job_id in self.store.cancellation_ids():
+                        raise asyncio.CancelledError
+                    decision.retry = Retry(
+                        endpoint=route.endpoint,
+                        model=route.model,
+                        reason=decision.reason,
+                        cause=reliability.retry_cause(error),
+                        failed_at=failed_at,
+                        latency_ms=decision.latency_ms.pop() if decision.latency_ms else None,
+                    )
+                    with self.store.connect() as conn:
+                        decision.retry_started_at = self.store.database_now(conn)
+                    decision.reason = "retry"
+                else:
+                    raise
+                if route.endpoint in brokers.unavailable(
+                    brokers.snapshot(self.settings, self.store.directory)
+                ):
+                    raise ProviderError("broker unavailable for recovery")
+                turn = await infer(messages, tools)
+                if adaptive and (
+                    turn.calls
+                    or not turn.clean_stop
+                    or not turn.text.strip()
+                    or (prefix and (turn.text.startswith(prefix) or prefix.endswith(turn.text)))
+                ):
+                    raise RelayError("model returned unusable continuation")
             if request.grant_id:
                 grants.read(self.relay, request.workspace, request.grant_id)
             if not turn.calls:
                 if not turn.text.strip():
                     raise RelayError("model returned an empty result")
-                answer = turn.text + suffix
+                answer = prefix + turn.text + suffix
+                if decision and len(answer) <= 40000:
+                    decision.inference_completed = True
                 if delegated and not delegated.lookup_succeeded:
                     if delegated.research and delegated.last_issue:
                         raise reliability.EvidenceFailure(delegated.last_issue == "empty")

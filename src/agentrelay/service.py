@@ -2,7 +2,7 @@ import asyncio
 import time
 from dataclasses import dataclass
 
-from . import embeddings, grants
+from . import embeddings, grants, tool_access
 from .config import Endpoint, ModelConfig, Settings
 from .domain import (
     JobDetail,
@@ -115,6 +115,7 @@ class Relay:
                 capacity=config.capacity,
                 priority=config.priority,
                 selection=config.selection,
+                preferred_for=model_config.preferred_for,
                 guidance=model_config.guidance,
                 pool=config.pool,
                 pool_capacity=self.settings.pools[config.pool].capacity if config.pool else None,
@@ -178,6 +179,14 @@ class Relay:
         if request.assignment:
             validate(self.settings, request)
             history(self.store, self.settings, request, owner)
+            if request.purpose == "work" and not request.evaluation and request.assignment.mcp:
+                for alias in request.assignment.mcp.required or ():
+                    if tool_access.pause_until(
+                        self.store, self.settings, request.workspace, alias, owner
+                    ):
+                        raise RelayError(
+                            "required lookup paused after empty results. Check get_mcp_health"
+                        )
         if request.grant_id:
             commit = grants.read(self, request.workspace, request.grant_id).commit
         elif request.workspace and request.mode != "complete":

@@ -29,6 +29,18 @@ Filter job history by workspace, rolling window and job purpose. Capacity shows 
 
 Job metrics cover submissions to currently configured workspaces. They exclude unscoped jobs and combined patch checks. Missing prices and insufficient samples appear as N/A. A successful job alone does not establish correctness.
 
+### Success by stage
+
+The overview and workspace table use separate denominators.
+
+| Stage | Numerator | Denominator |
+| --- | --- | --- |
+| Retrieval | Nonempty, successful MCP calls | Successful and failed MCP calls in the window, by call time. Local denials and pauses do not count. |
+| Inference | Jobs returning a complete model response, including later check failures | Successful and failed jobs submitted in the window with at least one recorded model request. Retries and continuations count once per job. |
+| Verified answers | Jobs passing all recorded checks | Successful and failed jobs with regular or protected check results. Unchecked text responses are unscored. |
+
+Zero samples show N/A. These rates measure different populations. Built-in public searches have no MCP call records. A successful lookup does not prove a claim. A passing check establishes only the tested properties. Older jobs lack some response metadata.
+
 ### Reliability targets
 
 | Target | Calculation |
@@ -41,7 +53,7 @@ Job metrics cover submissions to currently configured workspaces. They exclude u
 
 Use **Work only** to measure production outcomes. A matching pin is a proxy for redundancy. A different choice might reflect privacy or user intent. The comparison uses a fresh decision at claim time. The server does not know whether the orchestrator read an earlier recommendation. Explicit-only routes and linked turns stay outside this comparison. Pass the optional `orchestrator` label (`codex`, `opencode`, `hermes` or `other`) on submissions for the Clients table. Labels are self-reported and grant no access.
 
-Errors show fixed categories and rolling trends. Retries connects each first route and cause to the final route. Reliability includes provider and model failures, and excludes policy, tool and empty evidence failures. P50, P95 and P99 use nearest-rank durations in milliseconds for recorded inference calls including errors. No backfill for missing timings. Capacity shows worker slots and lease conditions, without sending probes. Its estimate uses the workspace queue and 30-day route averages after five successful work samples. An idle slot gives no guarantee of upstream health.
+Errors show fixed categories and rolling trends. Retries connects each first route and cause to the final route. Reliability includes provider and model failures, and excludes policy, tool and empty evidence failures. P50, P95 and P99 use nearest-rank durations in milliseconds for recorded inference calls including errors. No backfill for missing timings. Capacity reads slot counts, lease conditions and any worker broker reports. The dashboard sends no probes. Its estimate uses the workspace queue and 30-day route averages after five successful work samples. An idle slot gives no guarantee of upstream health.
 
 ## Required lookups
 
@@ -97,13 +109,39 @@ local_recovery = ["local", "backup"]
 ```
 
 - The list asserts locality and no marginal charge, including for proxies. AgentRelay rejects explicit, overflow, ungranted and positive-priced entries. Unknown prices stay unknown. Keep metered routes outside the list.
-- A first HTTP 502, 503 or request timeout permits one retry for built-in work on a permitted route. The worker keeps the same job, applies at least one second of backoff, rechecks capacity and budgets and honors pins. A timeout does not guarantee upstream cancellation. Unreported usage retains its reservation. An unpinned retry prefers another listed endpoint. The original job deadline includes retry wait. Never replay a tool call, grant, proposal, test, linked turn, attachment processing, search, sandbox or partial answer.
+- A first HTTP 502, 503 or request timeout permits one retry for built-in work on a permitted route. The worker keeps the same job, applies at least one second of backoff, rechecks capacity and budgets and honors pins. A timeout does not guarantee upstream cancellation. Unreported usage retains its reservation. An unpinned retry prefers another listed endpoint. The original job deadline includes retry wait. Recovery excludes tool execution, grants, proposals, tests, linked turns, repeated attachment processing, searches and sandbox replays.
 - The worker estimates input before selection and reserves the configured output window. The estimate uses UTF-8 bytes and role overhead. Actual tokenization varies. Built-in chat checks the serialized request before each call. If no single route fits, a local reviewer or document profile with supplied text splits the data into at most eight segments and synthesizes one answer. Each segment uses its own budget reservation. The task stays intact. The turn budget includes synthesis. If synthesis cannot fit, the job fails explicitly.
 - Set `adaptive_timeout_s` to allow longer calls for larger inputs, slow observed generation or a cold runtime. The endpoint ceiling and job limit still apply. Without this setting the original request timeout applies.
 - Three consecutive transient work failures pause an automatic route for 120 seconds by default. Existing provider backoff settings override sample count, window and pause. An eligible request probes recovery after the pause, limited to one concurrent automatic claim. No synthetic or paid probes run. A pin keeps the requested route.
 - Optionally set an absolute `capacity_file` in the endpoint GPU admission table. A local monitor supplies JSON such as `{"runtime_id":"local","state":"unleased","startup_s":45}`. Valid states are `busy`, `unleased` and `resident`. Use a private regular file owned by root or the service account, updated within 15 seconds. Stale data falls back to native lease checks. A hint never overrides a conflicting lease.
 
 Drain prior workers before upgrading. Keep workers on the same revision. Recovery metadata lives in the existing routing field. Older workers do not enforce the retry guard.
+
+### Adaptive output and recovery
+
+Set these optional fields in the relevant existing tables. Keep identical policy on the MCP server and workers. Each extra call uses the original deadline, turn limit, request size, context and budget checks.
+
+| Setting | Effect |
+| --- | --- |
+| Model `preferred_for = "simple"` or `"complex"` | Prefer an eligible automatic model with no configured positive marginal rate for matching unpinned work. Health and capability filters come first. Priority breaks ties inside a matching group. Without a match, normal routing applies. |
+| Endpoint `adaptive_output_tokens = 8192` | Allow a larger per-call ceiling for local OpenAI-compatible text work, including plain review and document inputs. Requires workspace `local_recovery`. Keep `max_output_tokens` as the baseline. |
+| Workspace `retry_prepared_inputs = true` | Permit a first transient inference failure on a `local_recovery` route to retry once in memory with the same model, endpoint, sanitized image or bound MCP evidence and tool permissions. No new lookup or image conversion. |
+| Endpoint `vision_load_s = 30` | With `adaptive_timeout_s`, allow for model load when residency is unknown or cold. The worker takes the larger of startup and GPU wait estimates, adds 10 to 70 seconds based on encoded image size, and clamps to the deadline and ceiling. Leave headroom above `timeout_s`. |
+| Tool `empty_pause_s = 120` | Pause a specific alias for the same owner and workspace after three consecutive empty work results in ten minutes. Use for sources where repeated misses indicate trouble. |
+
+For a small summarizer set `preferred_for = "simple"`. Use `"complex"` for the coding and reasoning model. Plain text defaults to complex unless the task starts with a recognized low-risk action such as classify, extract or summarize. A caller may supply `complexity` to text and profile submissions and `recommend_delegation`. Recommendations lack the task text and default to complex. Repository, tool, linked and image tasks stay complex. The hint never expands access. Pins and tests bypass preference routing.
+
+Complex requests start halfway between the baseline and ceiling, up to twice the baseline. Simple requests start at the baseline. If the larger allowance does not fit, the worker tries the baseline. A length stop permits one continuation with only visible answer text. With no visible text, the worker retries only if a larger allowance fits. A second truncation fails the job. Inspect `routing.output_limit`, `routing.continuations` and total usage. Check joins for omissions or repeated wording. No continuation runs for tool calls, attachments, segmented documents, prior retries, refusals or policy blocks.
+
+A paused required alias rejects new submissions and blocks queued calls. Optional calls receive an unavailable result. Read `empty_pause_until` in `get_mcp_health` for the UTC Unix expiry. Recommendations omit paused tools. Tests neither trip nor reset the pause. The next eligible work request after expiry tries the source again.
+
+### Broker health
+
+Set `broker_health_urls = { primary = "http://127.0.0.1:8080/health" }` in an endpoint table to enable monitoring. Use operator-controlled, read-only URLs without credentials, queries or fragments. Choose generic aliases suitable for display. Worker requests use no provider credentials, cookies, redirects or environment proxies. Each probe has a two-second deadline and an 8 KiB JSON limit. The worker waits five seconds between probes per URL.
+
+A ready response requires HTTP 200 and JSON with `upstream_healthy: true` or status `ok`, `healthy` or `ready`. Maintenance, recovery flags or an unhealthy upstream block dispatch. Busy responses, missing reports and reports older than 15 seconds also block dispatch unless another backend for the same route reports ready. Failure does not trigger paid overflow or move a pin. Unmonitored endpoints retain normal behavior.
+
+Inspect `broker_health` in `list_inference_models` or open **Capacity**. The private state directory stores only timestamp and status under a hashed filename. The server and dashboard need access to the worker's reports for matching advice. Each worker gates its own claims. Use one endpoint per backend for direct selection. A shared proxy chooses the individual backend behind its URL. Only configure multiple probes for a proxy with its own healthy-backend routing.
 
 ## Snapshot sync
 

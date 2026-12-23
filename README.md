@@ -97,7 +97,9 @@ With **Work only** selected, open **Errors** to find the five jobs still marked 
 
 ![The dark dashboard moves from workspace totals to timeout errors, successful retry routes and model latency percentiles.](docs/demo/dashboard-retries.gif)
 
-[How to read reliability metrics](docs/operators.md#reliability-targets) · [Configure local recovery](docs/operators.md#local-recovery)
+The overview and workspace table separate successful lookups, completed model responses and answers which passed recorded checks. An unchecked answer has no verification score. Open **Capacity** for individual broker status when monitoring is enabled.
+
+[Adaptive routing and recovery](docs/operators.md#adaptive-output-and-recovery) · [Broker health](docs/operators.md#broker-health) · [How to read reliability metrics](docs/operators.md#reliability-targets) · [Configure local recovery](docs/operators.md#local-recovery)
 
 ### Review code changes
 
