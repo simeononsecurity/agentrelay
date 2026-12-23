@@ -4,6 +4,7 @@
 
 | Version | Highlights | Upgrade guide |
 | --- | --- | --- |
+| [0.10.0](release-0.10.md) | Task preferences, bounded continuation, broker health and stage metrics | [Upgrade and opt in](release-0.10.md#upgrade) |
 | [0.9.0](release-0.9.md) | Adaptive routing, bounded local recovery and reliability metrics | [Upgrade all processes](release-0.9.md#upgrade) |
 | [0.8.1](release-0.8.1.md) | System, light and dark dashboard themes | [Restart the dashboard](release-0.8.1.md#upgrade) |
 | [0.8.0](release-0.8.md) | Optional dashboard, routing advice, required lookups, MCP health and snapshot sync | [Upgrade the queue](release-0.8.md#upgrade) |
