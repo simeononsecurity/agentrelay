@@ -219,6 +219,9 @@ def test_dashboard_is_private_and_read_only(relay):
 def test_v5_upgrade_preserves_history_and_dashboard_never_migrates(relay):
     sample(relay, "alpha")
     with relay.store.connect() as conn:
+        conn.execute("DROP INDEX audit_skip_assignment")
+        conn.execute("ALTER TABLE remote_audit DROP COLUMN skip_assignment")
+        conn.execute("ALTER TABLE remote_audit DROP COLUMN orchestrator")
         conn.execute("DROP INDEX audit_target")
         conn.execute("DROP INDEX job_outcome")
         conn.execute("ALTER TABLE remote_audit DROP COLUMN latency_ms")
@@ -336,3 +339,95 @@ def test_snapshot_refresh_preserves_provenance_and_exclusions(tmp_path):
             await refresh(cfg, src, "main")
 
     asyncio.run(verify())
+
+
+def test_skip_assignment_scope_and_dashboard(relay):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agentrelay.delegation import delegation_report, record_skip
+
+    def send(i):
+        return record_skip(
+            relay.store,
+            "PRIVATE_client",
+            "general",
+            "pin_unavailable",
+            f"PRIVATE_req{i}",
+            assignment_id="PRIVATE_assignment",
+            orchestrator="codex",
+        )
+
+    with ThreadPoolExecutor(4) as pool:
+        assert sum(r.recorded for r in pool.map(send, range(8))) == 1
+    assert not send(0).recorded
+    with pytest.raises(RelayError, match="orchestrator"):
+        record_skip(
+            relay.store,
+            "PRIVATE_client",
+            "general",
+            "pin_unavailable",
+            "changed",
+            assignment_id="PRIVATE_assignment",
+            orchestrator="other",
+        )
+    with pytest.raises(RelayError):
+        record_skip(
+            relay.store,
+            "PRIVATE_client",
+            "general",
+            "capacity_busy",
+            "different",
+            assignment_id="PRIVATE_assignment",
+            orchestrator="codex",
+        )
+    for client, workspace in [("second", "general"), ("PRIVATE_client", "outside")]:
+        assert record_skip(
+            relay.store,
+            client,
+            workspace,
+            "pin_unavailable",
+            "PRIVATE_req0",
+            assignment_id="PRIVATE_assignment",
+            orchestrator="opencode",
+        ).recorded
+    assert record_skip(relay.store, "second", "general", "service_unavailable", "old").recorded
+    report = delegation_report(relay.store, "general", 1, identity="PRIVATE_client")
+    assert report.skipped_by_reason == {"pin_unavailable": 1}
+    assert report.skipped_by_orchestrator == {"codex": 1}
+    assert report.skip_breakdown == {"pin_unavailable": {"codex": 1}}
+    for purpose in ("work", "all"):
+        data = dashboard.snapshot(relay.settings, None, purpose=purpose, workspace="general")
+        assert "PRIVATE_" not in json.dumps(data)
+        assert data["total"]["skips"] == 3 and not data["total"]["jobs"]
+        assert data["skip_breakdown"] == {
+            "pin_unavailable": {"codex": 1, "opencode": 1},
+            "service_unavailable": {"unclassified": 1},
+        }
+    for purpose in ("test", "unknown"):
+        assert not dashboard.snapshot(relay.settings, None, purpose=purpose)["skip_breakdown"]
+    with relay.store.connect() as conn:
+        for row in conn.execute("SELECT target,skip_assignment FROM remote_audit"):
+            assert "PRIVATE_" not in str(tuple(row))
+
+
+def test_v6_skip_upgrade_and_unknown_labels(relay):
+    from agentrelay.delegation import delegation_report, record_skip
+
+    store = relay.store
+    record_skip(store, "client", "general", "no_suitable_model", "existing")
+    with store.connect() as conn:
+        conn.execute("DROP INDEX audit_skip_assignment")
+        conn.execute("ALTER TABLE remote_audit DROP COLUMN skip_assignment")
+        conn.execute("ALTER TABLE remote_audit DROP COLUMN orchestrator")
+        conn.execute("PRAGMA user_version=6")
+    Store(store.directory).close()
+    assert not record_skip(
+        store, "client", "general", "no_suitable_model", "resume", assignment_id="existing"
+    ).recorded
+    assert dashboard.snapshot(relay.settings, None)["skip_breakdown"] == {
+        "no_suitable_model": {"unclassified": 1}
+    }
+    with store.connect() as conn:
+        conn.execute("UPDATE remote_audit SET action='skip.PRIVATE_note',orchestrator='PRIVATE_x'")
+    assert delegation_report(store, "general", 1).skip_breakdown == {"unknown": {"unclassified": 1}}
+    assert "PRIVATE" not in json.dumps(dashboard.snapshot(relay.settings, None))

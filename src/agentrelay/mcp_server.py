@@ -97,7 +97,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
             "semantic_search and find_similar_jobs. All three return job IDs. "
             "Set orchestrator to your client type when available. Use purpose=test for "
             "validation. Report a skipped delegation with "
-            "record_delegation_skip and a reason code only. "
+            "record_delegation_skip. Reuse an opaque assignment_id across resumed turns. "
             "Use submit_job_batch for independent jobs on one Git commit. "
             "Use get_job_patch to review a proposal and its checks. "
             "Use a stable request_id on retries and find_submission to recover lost IDs. "
@@ -679,8 +679,13 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         workspace: Name,
         reason: SkipReason,
         request_id: RequestId,
+        assignment_id: RequestId | None = None,
+        orchestrator: Orchestrator | None = None,
     ) -> SkipReceipt:
-        """Record one skipped assignment by reason only. Use an opaque unique retry ID.
+        """Record one skip per assignment. Keep assignment_id across continuations.
+        Reuse request_id for retries. Without assignment_id, request_id identifies the assignment.
+        Distinguish pin_unavailable, capacity_busy, capability_missing and connectivity_failure.
+        Report connectivity failures after reconnecting only if the assignment stayed skipped.
 
         For mismatches or privacy restrictions use an authorized text workspace.
         Do not include task details, repository names or private identifiers.
@@ -691,13 +696,20 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         if workspace not in relay.settings.workspaces:
             raise RelayError("unknown workspace")
         return record_skip(
-            relay.store, client.id if client else "stdio.local", workspace, reason, request_id
+            relay.store,
+            client.id if client else "stdio.local",
+            workspace,
+            reason,
+            request_id,
+            assignment_id=assignment_id,
+            orchestrator=orchestrator,
         )
 
     @register("get_delegation_report", READ_LOCAL)
     def get_delegation_report(workspace: Name, days: ReportDays = 1) -> DelegationReport:
         """Count work, tests, unclassified jobs and reported skips for a rolling window.
 
+        skip_breakdown groups reason by self-reported orchestrator.
         Client discovery and catalog probe counts span workspaces. Never sum them across reports.
         """
         client = authorize("get_delegation_report", workspace=workspace, scoped=True)

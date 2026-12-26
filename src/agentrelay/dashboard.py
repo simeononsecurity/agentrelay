@@ -15,6 +15,7 @@ from starlette.responses import JSONResponse, Response
 
 from . import __version__, insights, tool_access
 from .config import TokenRates
+from .delegation import skip_counts
 from .domain import FailureKind, RelayError, Status
 from .postgres import Postgres
 from .store import SCHEMA_VERSION
@@ -107,6 +108,7 @@ def snapshot(settings, postgres, days=7, purpose="all", workspace="", *, now=Non
     total = Counter(jobs=0, work=0, test=0, unknown=0, failed=0, succeeded=0, queued=0, running=0)
     errors = Counter()
     tools = []
+    skips = {}
     with reader(settings, postgres) as conn:
         for row in conn.execute(
             METRICS, (start, step, start, end, purpose, purpose, workspace, workspace)
@@ -162,14 +164,9 @@ def snapshot(settings, postgres, days=7, purpose="all", workspace="", *, now=Non
         diagnostics["capacity"] = insights.capacity(conn, settings, spaces, end)
         for name, counts in spaces.items():
             if purpose in ("all", "work"):
-                counts["skips"] = conn.execute(
-                    """
-                    SELECT COUNT(*) FROM remote_audit WHERE workspace=? AND
-                    substr(action,1,5)='skip.' AND outcome='succeeded'
-                    AND occurred_at BETWEEN ? AND ?
-                """,
-                    (name, start, end),
-                ).fetchone()[0]
+                for reason, caller, count in skip_counts(conn, name, start, end):
+                    skips.setdefault(reason, Counter())[caller] += count
+                    counts["skips"] += count
                 total["skips"] += counts["skips"]
             policy = settings.workspaces[name].mcp
             if policy:
@@ -199,6 +196,7 @@ def snapshot(settings, postgres, days=7, purpose="all", workspace="", *, now=Non
             for (w, e, m, s), n in live.items()
         ],
         tools=tools,
+        skip_breakdown=skips,
         spaces=[dict(name=k, **v) for k, v in spaces.items()],
         models=[dict(name=m, endpoint=e, **v) for (e, m), v in models.items()],
     )

@@ -1,6 +1,6 @@
 # Operating AgentRelay
 
-These commands require AgentRelay 0.8.0 or later. Drain jobs, stop old processes and back up the queue before upgrading. The worker and MCP listener upgrade database schema 5 to 6 on startup. Upgrade both together and refresh MCP discovery. Restore the backup before rolling back to 0.7.1. The dashboard never migrates storage.
+Drain jobs, stop old processes and back up the queue and configuration before upgrading. This branch upgrades SQLite and PostgreSQL from schema 5 or 6 to 7 on worker or MCP startup. Update all workers, listeners and dashboards together and refresh MCP tool discovery. The dashboard never migrates storage. Restore the backup before rolling back to a release using the older schema.
 
 ## Activity dashboard
 
@@ -24,8 +24,11 @@ Filter job history by workspace, rolling window and job purpose. Capacity shows 
 | Model usage | Five busiest assigned endpoint/model pairs by job count. See Models for every route. |
 | Workspaces and live queue | Jobs, running and queued counts, average runtime and reported tokens. Pending jobs have no selected model. |
 | Errors and MCP health | Job failure categories and aggregate tool call outcomes. Tool events use call time. No raw errors, job IDs, prompts, responses or patches. |
+| Skips | [Reported reasons](service-operations.md#delegation-reports) by orchestrator, with row totals and share of skips. Work and All jobs include skips. Tests and Unclassified exclude them. |
 | Delegation | Work jobs divided by work jobs plus reported skips. Missing skip reports inflate this figure. Tests include evaluations. Unclassified jobs stay separate. |
 | Estimated cost and savings | Historical input and output rates applied to reported tokens. Savings subtract estimated cost from the configured reference on matched samples only. Negative values mean a premium. Totals group usage before rounding and may differ from per-job billing. |
+
+The Skips table uses the reporting workspace and the first report time. A client might report a missing checkout in a separate text workspace. Orchestrator labels are self-reported. Older clients appear under Unclassified. A reported skip signals a client decision before dispatch. Job errors appear under Errors.
 
 Job metrics cover submissions to currently configured workspaces. They exclude unscoped jobs and combined patch checks. Missing prices and insufficient samples appear as N/A. A successful job alone does not establish correctness.
 

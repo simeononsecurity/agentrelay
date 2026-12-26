@@ -208,6 +208,32 @@ def test_authenticated_isolation_and_purpose(tmp_path, monkeypatch):
                 assert report["work_jobs"] == 1 and report["test_jobs"] == 2
                 assert report["client_model_lookups"] == report["client_workspace_lookups"] == 1
                 assert report["skipped_by_reason"] == {"privacy_restriction": 1}
+                assert report["skipped_by_orchestrator"] == {"unclassified": 1}
+                for reason in (
+                    "pin_unavailable",
+                    "capacity_busy",
+                    "capability_missing",
+                    "connectivity_failure",
+                ):
+                    params = dict(
+                        workspace="general",
+                        reason=reason,
+                        orchestrator="codex",
+                        assignment_id="opaque-key-" + reason,
+                        request_id="first-" + reason,
+                    )
+                    assert (await call(a, "record_delegation_skip", **params))["recorded"]
+                    params["request_id"] = "resume-" + reason
+                    assert not (await call(a, "record_delegation_skip", **params))["recorded"]
+                    await denied(
+                        a, "record_delegation_skip", **{**params, "orchestrator": "freeform"}
+                    )
+                    await denied(
+                        a, "record_delegation_skip", **{**params, "assignment_id": "bad id"}
+                    )
+                report = await call(a, "get_delegation_report", workspace="general")
+                assert report["skip_breakdown"]["pin_unavailable"] == {"codex": 1}
+                assert report["skipped_by_orchestrator"] == {"unclassified": 1, "codex": 4}
                 assert (await call(a, "get_delegation_report", workspace="demo"))["test_jobs"] == 2
                 assert len((await call(a, "list_recent_jobs"))["jobs"]) == 6
                 profiles = await call(a, "list_agent_profiles", workspace="general")
@@ -255,6 +281,7 @@ def test_authenticated_isolation_and_purpose(tmp_path, monkeypatch):
                 assert len((await call(b, "list_recent_jobs"))["jobs"]) == 3
                 report = await call(b, "get_delegation_report", workspace="general")
                 assert not report["work_jobs"] and not report["skipped_by_reason"]
+                assert not report["skip_breakdown"] and not report["skipped_by_orchestrator"]
                 assert (await call(b, "submit_text_completion", **args))["id"] != j["id"]
             for name in ("none", "readonly", "multi"):
                 async with connect(name) as s:
@@ -288,6 +315,8 @@ def test_window_legacy_and_skip_idempotency(tmp_path):
     assert not record_skip(store, "client", "general", "workspace_mismatch", "id").recorded
     with pytest.raises(RelayError):
         record_skip(store, "client", "general", "privacy_restriction", "id")
+    with pytest.raises(RelayError, match="different assignment"):
+        record_skip(store, "client", "general", "workspace_mismatch", "id", assignment_id="new")
     report = delegation_report(store, "general", 1)
     assert report.unclassified_jobs == 1 and report.work_jobs == report.test_jobs == 0
     assert report.skipped_by_reason == {"workspace_mismatch": 1}

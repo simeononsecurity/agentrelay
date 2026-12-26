@@ -2,7 +2,7 @@
 
 Delegate code reviews, research and other tasks to multiple model endpoints through one MCP server. Each workspace sets which files, models and tools an agent has permission to use.
 
-[Quick start](#quick-start) · [Upgrade to 0.10.0](#upgrade-to-0100) · [Dashboard](#dashboard) · [Demos](#demos) · [MCP tools](#mcp-tools) · [Docker](docs/mcp-container.md) · [Release notes](docs/releases.md) · [Latest release](https://github.com/simeononsecurity/agentrelay/releases/latest)
+[Quick start](#quick-start) · [Agent instructions and skills](#agent-instructions-and-skills) · [Upgrade to 0.10.0](#upgrade-to-0100) · [Dashboard](#dashboard) · [Demos](#demos) · [MCP tools](#mcp-tools) · [Docker](docs/mcp-container.md) · [Release notes](docs/releases.md) · [Latest release](https://github.com/simeononsecurity/agentrelay/releases/latest)
 
 [![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/simeononsecurity/agentrelay)
 
@@ -73,6 +73,19 @@ Add `--runner opencode` for a workspace configured with the [OpenCode runner and
 
 </details>
 
+## Agent instructions and skills
+
+Merge [the example AGENTS.md](examples/AGENTS.md) into your project instructions. Keep existing access rules and replace sample workspaces with grants returned by `list_allowed_workspaces`. For Codex, copy the selected skill folders into your project's `.agents/skills/` directory. Other clients should use their own skill directories. These examples do not grant permissions or configure endpoints.
+
+| Skill | Try asking |
+| --- | --- |
+| [Text analysis](examples/skills/agentrelay-analyze/SKILL.md) | Suggest boundary tests from a short specification. |
+| [Repository inspection](examples/skills/agentrelay-inspect/SKILL.md) | Trace a validation branch and identify one missing test. |
+| [Research with required evidence](examples/skills/agentrelay-research/SKILL.md) | Check a procedure against the approved [manuals connector](docs/delegated-tools.md#configure-one-lookup). |
+| [Delegation audit](examples/skills/agentrelay-audit/SKILL.md) | Compare three days of work, tests and skipped assignments. |
+
+**Upgrading from 0.10.0 on this branch** · Back up the database before starting the updated worker. [Schema 7](docs/operators.md) adds skip reporting by orchestrator. Upgrade the MCP service and dashboard together with the worker.
+
 ## Upgrade to 0.10.0
 
 Drain the queue and back up your configuration and job database. Upgrade the worker, MCP server and dashboard together, then refresh MCP tool discovery. The 0.9.0 database schema stays compatible.
@@ -115,6 +128,10 @@ Select **Work only** to exclude tests. The [stage metrics](docs/operators.md#suc
 | Verified answers | All recorded checks passed. Unchecked answers stay out of the denominator. |
 
 Open **Capacity** to see individual broker states. Use **MCP health** to distinguish empty results from timeouts and permission failures.
+
+Open **Skips** for a breakdown by reason and orchestrator. In this synthetic example, nine of 16 skipped assignments required a model outside the available catalog. None of the 16 reached inference.
+
+![Skips table in dark mode with totals for Codex, OpenCode, Hermes and unclassified clients.](docs/demo/dashboard-skips.png)
 
 ## Demos
 
@@ -213,7 +230,7 @@ For a first text task, choose a text-only workspace with `list_allowed_workspace
 
 Use a stable `request_id` for safe submission retries. For tool-free text jobs, use
 `submit_text_completion` locally or with an approved [text-only workspace](docs/service-operations.md#text-only-delegation).
-Use `record_delegation_skip` for a reason code and `get_delegation_report` for work, test and skip counts.
+Use [`record_delegation_skip`](docs/service-operations.md#delegation-reports) once per skipped assignment. Reuse its opaque ID across resumed turns. Open **Skips** on the dashboard or read `get_delegation_report` for reasons grouped by orchestrator.
 
 Add `--canonical-only` after `mcp` or `mcp-http` to advertise 36 tools. The default retains 13 compatibility aliases. [Recover a submission](docs/release-0.4.md#recover-a-lost-reply)
 

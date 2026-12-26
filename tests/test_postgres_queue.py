@@ -129,6 +129,41 @@ def test_postgres_text_reports_and_private_listing(postgres):
     assert len(page.jobs) == 1 and page.jobs[0].purpose == "work"
     report = delegation_report(a, "general", 1, identity="one", owner="one")
     assert report.work_jobs == 1 and report.skipped_by_reason == {"privacy_restriction": 1}
+    with ThreadPoolExecutor(2) as pool:
+        resumed = [
+            pool.submit(
+                record_skip,
+                db,
+                "one",
+                "general",
+                "capacity_busy",
+                f"send-{i}",
+                assignment_id="stable",
+                orchestrator="hermes",
+            )
+            for i, db in enumerate((a, b))
+        ]
+    assert sum(f.result().recorded for f in resumed) == 1
+    assert delegation_report(b, "general", 1, identity="one").skip_breakdown == {
+        "privacy_restriction": {"unclassified": 1},
+        "capacity_busy": {"hermes": 1},
+    }
+
+
+def test_postgres_v6_upgrade_preserves_skip_identity(postgres):
+    store, other = postgres
+    record_skip(store, "one", "general", "privacy_restriction", "assignment")
+    with store.connect() as conn:
+        conn.execute("ALTER TABLE remote_audit DROP COLUMN skip_assignment")
+        conn.execute("ALTER TABLE remote_audit DROP COLUMN orchestrator")
+        conn.execute("UPDATE agentrelay_schema_version SET version=6")
+    other.initialize_postgres()
+    assert not record_skip(
+        store, "one", "general", "privacy_restriction", "retry", assignment_id="assignment"
+    ).recorded
+    assert delegation_report(other, "general", 1, identity="one").skip_breakdown == {
+        "privacy_restriction": {"unclassified": 1}
+    }
 
 
 def test_postgres_claim_is_atomic_and_expired_worker_is_fenced(postgres):

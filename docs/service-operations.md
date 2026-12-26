@@ -62,11 +62,9 @@ results after the configured period, excluding external logs and backups.
 - Mark validation jobs and batches with `purpose="test"` or an MCP request ID
   starting with `test-`. Other submissions default to `work`. Benchmarks count
   as tests. Combined patch checks do not invoke models and are excluded.
-- For a skipped assignment, call `record_delegation_skip` with a permitted
-  workspace, opaque retry ID in `request_id` and a `reason` such as
-  `workspace_mismatch` or `privacy_restriction`. Use a text workspace for
-  mismatches. Send no project names or task content. The audit stores a digest
-  for retries. Unreported skips are unknown. Lookups never imply a skip.
+- Call `record_delegation_skip` for a definitive decision to skip a distinct assignment.
+  Use an authorized reporting workspace. For missing checkouts, use an approved text workspace.
+  Do not report queued jobs, failed jobs, uncertain submissions or successful redirects as skips.
 - Recent job summaries include the profile and parent job ID. Retention strips
   parent links and supplied evidence while preserving profile names for counts.
   The `work_by_profile` and `tests_by_profile` fields omit plain text jobs.
@@ -76,6 +74,34 @@ results after the configured period, excluding external logs and backups.
   Skip counts belong to the caller. Probe and lookup counts are client-wide.
   The local command `agentrelay delegation-report general --days 7` aggregates
   across clients.
+
+### Skip reasons and retries
+
+| Reason | When to report |
+| --- | --- |
+| `pin_unavailable` | A required model is absent from the authorized catalog. Keep independent assignments eligible. |
+| `capacity_busy` | All suitable routes are busy and waiting is unsuitable. |
+| `capability_missing` | No approved route supports the required context size, modality or tool. |
+| `connectivity_failure` | A connection problem prevented delegation. Report after reconnecting only if the task stayed skipped. |
+| `workspace_mismatch`, `privacy_restriction`, `budget_limit` | A checkout, data boundary or budget prevents delegation. |
+| `no_independent_task`, `requires_direct_access`, `user_requested_solo` | Work belongs with the coordinator. |
+| `no_suitable_model`, `service_unavailable` | Broader route or service constraints. Older servers accept these for the first three reasons and connectivity, respectively. |
+
+Example arguments for `record_delegation_skip` follow. Generate your own opaque IDs. Do not send project names, prompts, model IDs or private identifiers.
+
+```json
+{
+  "workspace": "general",
+  "reason": "pin_unavailable",
+  "orchestrator": "codex",
+  "assignment_id": "a-68c44f0d7b23",
+  "request_id": "r-210bd4a8f3cb"
+}
+```
+
+Keep the same assignment ID, reporting workspace and receipt across handoffs and resumed turns. Reuse the request ID for transport retries. A resumed client with a new request ID and the original assignment ID receives `recorded=false`. A conflicting reason or explicit orchestrator raises an error. A new assignment needs a new ID even when the reason matches. Without `assignment_id`, the server uses `request_id`. Older servers accept only workspace, reason and request ID. Use the stable assignment ID as the request ID across versions.
+
+The audit stores digests scoped to the authenticated client and workspace. The optional orchestrator is a label, never a permission boundary. Choose `codex`, `opencode`, `hermes` or `other`. Missing labels appear as `unclassified`. In `get_delegation_report`, `skipped_by_reason` and `skipped_by_orchestrator` are totals for the same events. Read `skip_breakdown[reason][orchestrator]` for their intersection. Unreported skips are unknown. Catalog lookups alone never imply a skip.
 
 ## Choosing a model
 

@@ -24,7 +24,7 @@ const money = n => new Intl.NumberFormat("en-US", {
 }).format(n/1e6);
 const rate = m => pct(m.succeeded || 0, (m.succeeded || 0) + (m.failed || 0));
 const byJobs = (a,b) => (b.jobs || 0) - (a.jobs || 0);
-let data, active = 0, loading;
+let data, active = "workspaces", loading;
 
 function el(tag, text, cls) {
   const node = document.createElement(tag);
@@ -163,19 +163,20 @@ function table() {
   if (!data) return;
   const rows=[], view=$("table");
   let headers;
-  if (active<2) {
-    headers=[active?"Model":"Workspace","Jobs","Successful","Failed","Success rate","Running","Queued","Avg. run","Tokens"];
-    if (!active) headers.push("Retrieval","Inference","Verified answers");
-    for (const m of (active?data.models:data.spaces).slice().sort(byJobs)) {
+  if (active==="workspaces" || active==="models") {
+    const models=active==="models";
+    headers=[models?"Model":"Workspace","Jobs","Successful","Failed","Success rate","Running","Queued","Avg. run","Tokens"];
+    if (!models) headers.push("Retrieval","Inference","Verified answers");
+    for (const m of (models?data.models:data.spaces).slice().sort(byJobs)) {
       const title=el("span",m.name);
-      if (active) title.append(el("small",m.endpoint));
+      if (models) title.append(el("small",m.endpoint));
       const badge=rate(m)==="N/A"?"N/A":el("span",rate(m),"rate"+(m.failed?" low":""));
       rows.push([title,fmt(m.jobs),fmt(m.succeeded),el("span",fmt(m.failed),m.failed?"failed":""),badge,
         fmt(m.running),fmt(m.queued),m.timed?(m.seconds/m.timed).toFixed(1)+"s":"N/A",m.tokens||m.known?fmt(m.tokens):"N/A"]);
-      if (!active) rows.at(-1).push(pct(m.retrieved||0,m.retrievals),
+      if (!models) rows.at(-1).push(pct(m.retrieved||0,m.retrievals),
         pct(m.inferred||0,m.inference_jobs),pct(m.verified||0,m.checked));
     }
-  } else if (active===2) {
+  } else if (active==="errors") {
     headers=["Cause","Workspace","Model","Task","Failures","Share","Trend · UTC"];
     for (const m of data.failures.slice().sort((a,b)=>b.count-a.count)) {
       const cause=el("span",m.cause.replaceAll("_"," "));
@@ -183,7 +184,7 @@ function table() {
       rows.push([cause,m.workspace,m.model||"Unassigned",m.task,fmt(m.count),
         pct(m.count,data.total.failed),spark(m.trend)]);
     }
-  } else if (active===3) {
+  } else if (active==="tools") {
     headers=["Tool","Workspace","Calls","Nonempty","Empty","Success","Avg. latency","Latest result","Issues"];
     for (const m of data.tools) {
       rows.push([m.tool,m.workspace,fmt(m.calls),fmt(m.succeeded),fmt(m.issues.empty),pct(m.succeeded,m.calls),
@@ -192,33 +193,57 @@ function table() {
         Object.entries(m.issues).map(([k,n])=>k.replaceAll("_"," ")+" × "+n).join(", ")||"None"]);
     }
   }
-  if (active===4) {
+  if (active==="queue") {
     headers=["Workspace","Status","Endpoint","Model","Jobs"];
     for (const m of data.live) rows.push([m.workspace,m.status,m.endpoint||"Pending",m.model||"Pending",fmt(m.count)]);
   }
-  if (active===5) {
+  if (active==="reliability") {
     headers=["Model","Endpoint","Attempt success","Failures","Timed calls","P50","P95","P99"];
     for (const m of data.inference) rows.push([m.model,m.endpoint,rate(m),fmt(m.failed),fmt(m.samples),
       ...[m.p50,m.p95,m.p99].map(n=>n==null?"N/A":fmt(n)+" ms")]);
   }
-  if (active===6) {
+  if (active==="capacity") {
     headers=["Model","Endpoint","Workspace","Selection","Last hour","Free slots","GPU lease","Broker health","Queued","Est. wait"];
     for (const m of data.capacity) rows.push([m.model,m.endpoint,m.workspace,m.selection,
       m.age_s==null?"Unknown":m.latest+" · "+fmt(m.age_s)+"s ago",fmt(m.available),
       m.admission,Object.entries(m.brokers||{}).map(([k,v])=>k+" · "+v).join(", ")||"Off",
       fmt(m.queued),m.wait==null?"N/A":fmt(m.wait)+"s"]);
   }
-  if ([7,9,10].includes(active)) {
-    headers=[active===7?"Selection":active===9?"Client":"Task","Finished","First attempt","Eventual",
+  if (["routing","clients","tasks"].includes(active)) {
+    headers=[active==="routing"?"Selection":active==="clients"?"Client":"Task","Finished","First attempt","Eventual",
       "Recovered","Pinned","Aligned","Different"];
-    const list=active===7?data.routing:active===9?data.callers:data.tasks;
+    const list=active==="routing"?data.routing:active==="clients"?data.callers:data.tasks;
     for (const m of list.slice().sort(byJobs)) rows.push([m.name.replaceAll("_"," "),fmt(m.jobs),
       pct(m.first,m.jobs),rate(m),fmt(m.recovered),fmt(m.pinned),fmt(m.aligned),fmt(m.different)]);
   }
-  if (active===8) {
+  if (active==="retries") {
     headers=["First attempt","Cause","Retry route","Retried","Recovered","Success"];
     for (const m of data.retries) rows.push([m.source+" / "+m.source_model,m.cause.replaceAll("_"," "),
       m.endpoint+" / "+m.model,fmt(m.jobs),fmt(m.recovered),rate(m)]);
+  }
+  if (active==="skips") {
+    const labels={codex:"Codex",opencode:"OpenCode",hermes:"Hermes",other:"Other",unclassified:"Unclassified"};
+    const entries=Object.entries(data.skip_breakdown);
+    const callers=Object.keys(labels).filter(key=>entries.some(([,counts])=>counts[key]));
+    const count=counts=>Object.values(counts).reduce((sum,n)=>sum+n,0);
+    headers=["Skip reason",...callers.map(key=>labels[key]),"Total","Share"];
+    for (const [reason,counts] of entries.sort((a,b)=>count(b[1])-count(a[1])||a[0].localeCompare(b[0]))) {
+      const reasons={
+        pin_unavailable:"Pinned model unavailable",capacity_busy:"All eligible routes busy",
+        capability_missing:"Missing capability",connectivity_failure:"Connection failed"
+      };
+      const title=reasons[reason]||reason.replaceAll("_"," ");
+      rows.push([title[0].toUpperCase()+title.slice(1),...callers.map(key=>fmt(counts[key])),
+        fmt(count(counts)),pct(count(counts),data.total.skips)]);
+    }
+    if (entries.length) {
+      rows.push([el("strong","All skips"),...callers.map(key=>
+        fmt(entries.reduce((sum,[,counts])=>sum+(counts[key]||0),0))),fmt(data.total.skips),"100%"]);
+    } else {
+      const work=["work","all"].includes($("purpose").value);
+      view.replaceChildren(el("p",work?"No skips reported in this view.":"Skips appear under All jobs or Work only.","empty"));
+      return;
+    }
   }
   const grid=el("table"), head=grid.createTHead().insertRow(), body=grid.createTBody();
   for (const name of headers) head.append(el("th",name));
@@ -226,9 +251,12 @@ function table() {
     const row=body.insertRow();
     for (const item of items) row.insertCell().append(item);
   }
-  view.replaceChildren(rows.length?grid:el("p",[
-    "No configured workspaces.","No assigned models.","No failed jobs in this view.","No delegated tools configured.","No active jobs."
-  ][active]||"No observations in this view.","empty"));
+  const empty={
+    workspaces:"No configured workspaces.", models:"No assigned models.",
+    errors:"No failed jobs in this view.", tools:"No delegated tools configured.",
+    queue:"No active jobs."
+  };
+  view.replaceChildren(rows.length?grid:el("p",empty[active]||"No observations in this view.","empty"));
 }
 
 async function refresh() {
@@ -273,8 +301,8 @@ document.addEventListener("DOMContentLoaded", () => {
     };
   }
   const tabs = document.querySelectorAll("nav button");
-  tabs.forEach((tab,i)=>tab.onclick=()=>{
-    active=i;
+  tabs.forEach(tab=>tab.onclick=()=>{
+    active=tab.dataset.view;
     tabs.forEach(t=>t.setAttribute("aria-pressed",String(t===tab)));
     table();
   });

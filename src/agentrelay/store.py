@@ -81,7 +81,13 @@ LEASE_SCHEMA = (
     "ALTER TABLE jobs ADD COLUMN lease_expires DOUBLE PRECISION",
     "CREATE INDEX IF NOT EXISTS job_lease ON jobs(lease_expires) WHERE status = 'running'",
 )
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
+SKIP_SCHEMA = (
+    "ALTER TABLE remote_audit ADD COLUMN skip_assignment TEXT",
+    "ALTER TABLE remote_audit ADD COLUMN orchestrator TEXT",
+    "CREATE INDEX IF NOT EXISTS audit_skip_assignment ON remote_audit(skip_assignment) "
+    "WHERE skip_assignment IS NOT NULL",
+)
 TELEMETRY_SCHEMA = (
     "ALTER TABLE remote_audit ADD COLUMN latency_ms INTEGER",
     "ALTER TABLE remote_audit ADD COLUMN issue TEXT",
@@ -107,6 +113,12 @@ RELEASE_SCHEMA = (
     WHERE finished_at IS NOT NULL
     """,
 )
+
+
+def upgrade_statements(version: int):
+    if version == 5:
+        yield from TELEMETRY_SCHEMA
+    yield from SKIP_SCHEMA
 
 
 def payload_digest(payload: str) -> str:
@@ -153,7 +165,7 @@ class Store:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
             if version == SCHEMA_VERSION:
                 return
-            if version not in {0, 1, 2, 3, 4, 5}:
+            if version not in {0, 1, 2, 3, 4, 5, 6}:
                 raise RelayError("job database schema is newer than this version of AgentRelay")
             from .batches import BATCH_SCHEMA
             from .controls import BUDGET_SCHEMA
@@ -164,8 +176,8 @@ class Store:
                 for statement in SCHEMA.split(";"):
                     if statement.strip():
                         conn.execute(statement)
-            elif version == 5:
-                for statement in TELEMETRY_SCHEMA:
+            elif version in (5, 6):
+                for statement in upgrade_statements(version):
                     conn.execute(statement)
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 conn.commit()
@@ -193,7 +205,7 @@ class Store:
                 conn.execute("ALTER TABLE batches ADD COLUMN request_digest TEXT")
             for statement in (*RELEASE_SCHEMA, *BUDGET_SCHEMA, *AUDIT_SCHEMA, HEARTBEAT_SCHEMA):
                 conn.execute(statement)
-            for statement in (*OWNER_SCHEMA, *LEASE_SCHEMA, *TELEMETRY_SCHEMA):
+            for statement in (*OWNER_SCHEMA, *LEASE_SCHEMA, *TELEMETRY_SCHEMA, *SKIP_SCHEMA):
                 conn.execute(statement)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.commit()
@@ -213,8 +225,8 @@ class Store:
                 "SELECT version FROM agentrelay_schema_version WHERE singleton = 1"
             ).fetchone()
             if previous is not None:
-                if previous[0] == 5:
-                    for statement in TELEMETRY_SCHEMA:
+                if previous[0] in (5, 6):
+                    for statement in upgrade_statements(previous[0]):
                         conn.execute(statement)
                     conn.execute(
                         "UPDATE agentrelay_schema_version SET version=? WHERE singleton=1",
@@ -236,6 +248,7 @@ class Store:
                 *OWNER_SCHEMA,
                 *LEASE_SCHEMA,
                 *TELEMETRY_SCHEMA,
+                *SKIP_SCHEMA,
             )
             for statement in statements:
                 if statement.strip():
