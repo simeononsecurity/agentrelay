@@ -1,6 +1,6 @@
 # Operating AgentRelay
 
-Drain jobs, stop old processes and back up the queue and configuration before upgrading. This branch upgrades SQLite and PostgreSQL from schema 5 or 6 to 7 on worker or MCP startup. Update all workers, listeners and dashboards together and refresh MCP tool discovery. The dashboard never migrates storage. Restore the backup before rolling back to a release using the older schema.
+Drain jobs, stop old processes and back up the queue and configuration before upgrading. AgentRelay 0.11.0 upgrades SQLite and PostgreSQL from schema 5 or 6 to 7 on worker or MCP startup. Update all workers, listeners and dashboards together and refresh MCP tool discovery. The dashboard never migrates storage. Restore the backup before rolling back to a release using the older schema.
 
 ## Activity dashboard
 

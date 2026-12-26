@@ -2,7 +2,7 @@
 
 Delegate code reviews, research and other tasks to multiple model endpoints through one MCP server. Each workspace sets which files, models and tools an agent has permission to use.
 
-[Quick start](#quick-start) · [Agent instructions and skills](#agent-instructions-and-skills) · [Upgrade to 0.10.0](#upgrade-to-0100) · [Dashboard](#dashboard) · [Demos](#demos) · [MCP tools](#mcp-tools) · [Docker](docs/mcp-container.md) · [Release notes](docs/releases.md) · [Latest release](https://github.com/simeononsecurity/agentrelay/releases/latest)
+[Quick start](#quick-start) · [Agent instructions and skills](#agent-instructions-and-skills) · [Upgrade to 0.11.0](#upgrade-to-0110) · [Dashboard](#dashboard) · [Demos](#demos) · [MCP tools](#mcp-tools) · [Docker](docs/mcp-container.md) · [Release notes](docs/releases.md) · [Latest release](https://github.com/simeononsecurity/agentrelay/releases/latest)
 
 [![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/simeononsecurity/agentrelay)
 
@@ -84,30 +84,17 @@ Merge [the example AGENTS.md](examples/AGENTS.md) into your project instructions
 | [Research with required evidence](examples/skills/agentrelay-research/SKILL.md) | Check a procedure against the approved [manuals connector](docs/delegated-tools.md#configure-one-lookup). |
 | [Delegation audit](examples/skills/agentrelay-audit/SKILL.md) | Compare three days of work, tests and skipped assignments. |
 
-**Upgrading from 0.10.0 on this branch** · Back up the database before starting the updated worker. [Schema 7](docs/operators.md) adds skip reporting by orchestrator. Upgrade the MCP service and dashboard together with the worker.
+## Upgrade to 0.11.0
 
-## Upgrade to 0.10.0
+**Database migration required.** Drain jobs, stop the old services and back up configuration and state. Start the new worker first to migrate to schema 7. Upgrade the MCP listener and dashboard to the same build. Refresh your client's MCP tools. Restore the backup before rolling back to an older version.
 
-Drain the queue and back up your configuration and job database. Upgrade the worker, MCP server and dashboard together, then refresh MCP tool discovery. The 0.9.0 database schema stays compatible.
-
-**Offline profile sandbox**
-
-Rebuild the image on each worker host for the [Pillow security fix](docs/release-0.10.md#profile-sandbox-security-update). Set `profile_sandbox.image` to the full ID printed below before restarting the worker.
-
-```sh
-docker build -f Dockerfile.profiles -t agentrelay-profiles:local .
-docker image inspect --format '{{.Id}}' agentrelay-profiles:local
-```
-
-| New option | When to enable |
+| Change | How to use |
 | --- | --- |
-| [Task routing](docs/operators.md#adaptive-output-and-recovery) | Set `preferred_for` to `simple` for extraction or `complex` for code review. Explicit model pins take precedence. |
-| [Local recovery](docs/operators.md#local-recovery) | Allow one continuation after a length stop or one retry after a transient model failure. Reuse prepared evidence without repeating a lookup. |
-| [Vision timeouts](docs/operators.md#adaptive-output-and-recovery) | Set `adaptive_timeout_s` above `timeout_s` to leave room for image processing, GPU waits and model loading. |
-| [Broker checks](docs/operators.md#broker-health) | Monitor individual backends. A monitored endpoint needs at least one ready backend before dispatch. |
-| [Empty lookup pauses](docs/operators.md#adaptive-output-and-recovery) | Set `empty_pause_s` on a tool to pause repeated misses for one caller and workspace. Required evidence stays mandatory. |
+| [Skip reasons and retries](docs/service-operations.md#skip-reasons-and-retries) | Report unavailable pins, busy routes, missing capabilities and connectivity failures separately. Reuse an opaque assignment ID across resumed turns. |
+| [Dashboard](#dashboard) | Open **Skips** for counts by reason and orchestrator. Older reports appear under Unclassified. |
+| [Client examples](#agent-instructions-and-skills) | Start with the sample instructions and choose skills for your workflow. |
 
-These options start disabled. Enable extra calls only on trusted, unmetered local routes. [Full upgrade guide](docs/release-0.10.md#upgrade) · [Example settings](agentrelay.example.toml)
+[Upgrade guide](docs/release-0.11.md#upgrade) · [Earlier profile sandbox security update](docs/release-0.10.md#profile-sandbox-security-update) · [Example settings](agentrelay.example.toml)
 
 ## Dashboard
 

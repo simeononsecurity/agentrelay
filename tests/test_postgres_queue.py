@@ -150,13 +150,23 @@ def test_postgres_text_reports_and_private_listing(postgres):
     }
 
 
-def test_postgres_v6_upgrade_preserves_skip_identity(postgres):
+def test_postgres_v6_upgrade_preserves_skip_identity(postgres, monkeypatch):
+    from agentrelay import store as storage
+    from agentrelay.postgres import DatabaseError
+
     store, other = postgres
     record_skip(store, "one", "general", "privacy_restriction", "assignment")
     with store.connect() as conn:
         conn.execute("ALTER TABLE remote_audit DROP COLUMN skip_assignment")
         conn.execute("ALTER TABLE remote_audit DROP COLUMN orchestrator")
         conn.execute("UPDATE agentrelay_schema_version SET version=6")
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "SKIP_SCHEMA", (*storage.SKIP_SCHEMA, "INVALID SQL"))
+        with pytest.raises(DatabaseError):
+            other.initialize_postgres()
+    with store.connect() as conn:
+        assert conn.execute("SELECT version FROM agentrelay_schema_version").fetchone()[0] == 6
+    other.initialize_postgres()
     other.initialize_postgres()
     assert not record_skip(
         store, "one", "general", "privacy_restriction", "retry", assignment_id="assignment"

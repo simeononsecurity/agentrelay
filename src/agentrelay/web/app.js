@@ -224,9 +224,11 @@ function table() {
   if (active==="skips") {
     const labels={codex:"Codex",opencode:"OpenCode",hermes:"Hermes",other:"Other",unclassified:"Unclassified"};
     const entries=Object.entries(data.skip_breakdown);
-    const callers=Object.keys(labels).filter(key=>entries.some(([,counts])=>counts[key]));
+    const present=new Set(entries.flatMap(([,counts])=>Object.keys(counts)));
+    const callers=Object.keys(labels).filter(key=>present.has(key));
+    callers.push(...Array.from(present).filter(key=>!Object.hasOwn(labels,key)).sort());
     const count=counts=>Object.values(counts).reduce((sum,n)=>sum+n,0);
-    headers=["Skip reason",...callers.map(key=>labels[key]),"Total","Share"];
+    headers=["Skip reason",...callers.map(key=>Object.hasOwn(labels,key)?labels[key]:key),"Total","Share"];
     for (const [reason,counts] of entries.sort((a,b)=>count(b[1])-count(a[1])||a[0].localeCompare(b[0]))) {
       const reasons={
         pin_unavailable:"Pinned model unavailable",capacity_busy:"All eligible routes busy",

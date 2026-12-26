@@ -410,7 +410,8 @@ def test_skip_assignment_scope_and_dashboard(relay):
             assert "PRIVATE_" not in str(tuple(row))
 
 
-def test_v6_skip_upgrade_and_unknown_labels(relay):
+def test_v6_skip_upgrade_and_unknown_labels(relay, monkeypatch):
+    from agentrelay import store as storage
     from agentrelay.delegation import delegation_report, record_skip
 
     store = relay.store
@@ -420,6 +421,17 @@ def test_v6_skip_upgrade_and_unknown_labels(relay):
         conn.execute("ALTER TABLE remote_audit DROP COLUMN skip_assignment")
         conn.execute("ALTER TABLE remote_audit DROP COLUMN orchestrator")
         conn.execute("PRAGMA user_version=6")
+
+    # Fail after both ALTERs but before the version bump. Reopening must be safe.
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "SKIP_SCHEMA", (*storage.SKIP_SCHEMA, "INVALID SQL"))
+        with pytest.raises(sqlite3.OperationalError, match="syntax error"):
+            Store(store.directory)
+    with store.connect() as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(remote_audit)")}
+        assert {"skip_assignment", "orchestrator"}.isdisjoint(columns)
+    Store(store.directory).close()
     Store(store.directory).close()
     assert not record_skip(
         store, "client", "general", "no_suitable_model", "resume", assignment_id="existing"
