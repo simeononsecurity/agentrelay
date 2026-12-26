@@ -12,7 +12,7 @@ from uuid import uuid4
 import httpx
 from pydantic import ValidationError
 
-from . import brokers, embeddings, grants, profiles, reliability, tool_access
+from . import brokers, embeddings, grants, profiles, reliability, skills, tool_access
 from .admission import gpu_admission
 from .combined import combine
 from .controls import BudgetExceeded, BudgetMeter
@@ -234,7 +234,15 @@ class Worker:
                         )
                     measured = observations[cohort]
                 routes = self.relay.routes(request)
+                try:
+                    selection = skills.resolve(self.settings, request)
+                except RelayError as exc:
+                    self.store.reject(job_id, str(exc))
+                    continue
                 tokens, wire = reliability.size(request)
+                if selection.prompt:
+                    tokens += reliability.estimate(selection.prompt)
+                    wire += len(json.dumps(selection.prompt))
                 if prior:
                     routes = [r for r in routes if reliability.local(request, r, workspace)]
                 fitting = [r for r in routes if reliability.fits(r, tokens, wire)]
@@ -364,6 +372,9 @@ class Worker:
                     continue
                 decision.task_class = category
                 decision.estimated_input_tokens = tokens
+                decision.skill_versions = selection.versions
+                decision.skill_variant = selection.variant
+                decision.skill_input_tokens_estimate = reliability.estimate(selection.prompt)
                 history = stats.get((route.endpoint, route.model)) if stats else None
                 if history and history.evidence.samples < workspace.adaptive_min_samples:
                     history = None
@@ -744,6 +755,7 @@ class Worker:
                 system, messages, suffix = await profiles.prepare(
                     self.store, self.settings, job_id, request, route.config.protocol
                 )
+            system += skills.resolve(self.settings, request).prompt
             if request.assignment.mcp is not None:
                 delegated = tool_access.JobTools(self.settings, self.store, job_id, request)
                 system += (

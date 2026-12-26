@@ -4,6 +4,7 @@
 
 | Version | Highlights | Upgrade guide |
 | --- | --- | --- |
+| [0.12.0](release-0.12.md) | Optional worker skills, version pins and performance comparisons | [Enable skills](release-0.12.md#upgrade) |
 | [0.11.0](release-0.11.md) | Skip reporting by reason and orchestrator, resumed assignments and client examples | [Migrate to schema 7](release-0.11.md#upgrade) |
 | [0.10.0](release-0.10.md) | Task preferences, bounded continuation, broker health and stage metrics | [Upgrade and opt in](release-0.10.md#upgrade) |
 | [0.9.0](release-0.9.md) | Adaptive routing, bounded local recovery and reliability metrics | [Upgrade all processes](release-0.9.md#upgrade) |

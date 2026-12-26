@@ -6,7 +6,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from . import embeddings, profile_tools, reliability, tool_access
+from . import embeddings, profile_tools, reliability, skills, tool_access
 from .config import Name, Role, Settings, Source
 from .domain import JobRequest, RelayError
 from .store import Store
@@ -33,6 +33,8 @@ GUIDES = {
 
 
 class ProfileInfo(BaseModel):
+    skills: list[Name] = Field(default_factory=list)
+    preset_skill: Name | None = None
     mcp_tools: list[tool_access.ToolInfo] = Field(default_factory=list)
     name: Name
     role: Role
@@ -45,7 +47,7 @@ class ProfileInfo(BaseModel):
 
 def catalog(settings: Settings, workspace: str) -> list[ProfileInfo]:
     config = settings.workspaces.get(workspace)
-    if not config or not (config.text_only or config.mcp):
+    if not config or not (config.text_only or config.mcp or config.skills):
         raise RelayError("choose a text-only workspace or a repository with reference tools")
     result = []
     for name in config.profiles:
@@ -68,6 +70,8 @@ def catalog(settings: Settings, workspace: str) -> list[ProfileInfo]:
             continue
         result.append(
             ProfileInfo(
+                skills=config.skills.get(name, []),
+                preset_skill=settings.profiles[name].preset_skill,
                 name=name,
                 mcp_tools=grants,
                 role=role,
@@ -88,7 +92,14 @@ def validate(settings: Settings, request: JobRequest) -> Role:
     info = next((x for x in catalog(settings, request.workspace) if x.name == a.profile), None)
     if not info:
         raise RelayError("profile unavailable for this workspace")
-    fields = set(a.model_dump(exclude_none=True)) - {"profile", "parent_job_id"}
+    skills.resolve(settings, request)
+    fields = set(a.model_dump(exclude_none=True)) - {
+        "profile",
+        "parent_job_id",
+        "skills",
+        "skill_versions",
+        "skill_variant",
+    }
     if a.mcp is not None:
         tool_access.resolve(settings, request.workspace, a.profile, a.mcp)
         fields.remove("mcp")

@@ -7,9 +7,10 @@ from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationInfo, model_validator
 
 from .remote_config import RemoteConfig, canonical_origin
+from .skill_files import Skill, load_skill
 
 Name = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_-]{0,62}$")]
 ArgumentName = Annotated[str, Field(pattern=r"^[a-zA-Z_][a-zA-Z0-9_.-]{0,127}$")]
@@ -272,6 +273,7 @@ Source = Literal["wikipedia", "crossref"]
 
 
 class Profile(StrictModel):
+    preset_skill: Name | None = Field(default=None, exclude_if=lambda value: value is None)
     role: Role
     instructions: str = Field(default="", max_length=1500)
 
@@ -342,6 +344,8 @@ class ProviderBackoff(StrictModel):
 
 
 class Workspace(StrictModel):
+    skills: dict[Name, list[Name]] = Field(default_factory=dict, max_length=32)
+    skill_endpoints: list[Name] | None = Field(default=None, min_length=1, max_length=32)
     retry_prepared_inputs: bool = False
     adaptive_min_samples: int = Field(default=5, ge=3, le=100)
     local_recovery: list[Name] = Field(default_factory=list, max_length=32)
@@ -403,7 +407,14 @@ class Workspace(StrictModel):
         elif not self.path or not self.include:
             raise ValueError("repository workspaces require path and include")
         if not self.text_only and (
-            (self.profiles and (not self.mcp or set(self.profiles) != self.mcp.profiles.keys()))
+            (
+                self.profiles
+                and (
+                    self.temporary
+                    or set(self.profiles)
+                    != self.skills.keys() | (self.mcp.profiles.keys() if self.mcp else set())
+                )
+            )
             or self.research_sources
             or self.allow_pdf
             or self.allow_images
@@ -432,6 +443,8 @@ class Pool(StrictModel):
 
 
 class Settings(StrictModel):
+    skills_dir: str | None = Field(default=None, min_length=1, max_length=1024)
+    _skills: dict[str, Skill] = PrivateAttr(default_factory=dict)
     mcp_servers: dict[Name, MCPServer] = Field(default_factory=dict, max_length=64)
     mcp_tools: dict[Name, MCPTool] = Field(default_factory=dict, max_length=256)
     profiles: dict[Name, Profile] = Field(default_factory=dict, max_length=64)
@@ -457,7 +470,7 @@ class Settings(StrictModel):
     workspaces: dict[Name, Workspace] = Field(default_factory=dict, max_length=64)
 
     @model_validator(mode="after")
-    def check_links(self) -> "Settings":
+    def check_links(self, info: ValidationInfo) -> "Settings":
         for alias, tool in self.mcp_tools.items():
             if tool.server not in self.mcp_servers or tool.constants.keys() & tool.bindings.keys():
                 raise ValueError("invalid MCP tool server or conflicting argument bindings")
@@ -529,6 +542,28 @@ class Settings(StrictModel):
         for name, workspace in self.workspaces.items():
             if set(workspace.profiles) - self.profiles.keys():
                 raise ValueError("unknown agent profile")
+            if workspace.skill_endpoints and (
+                not workspace.skills or set(workspace.skill_endpoints) - set(workspace.endpoints)
+            ):
+                raise ValueError("invalid skill endpoint restriction")
+            if set(workspace.skills) - set(workspace.profiles):
+                raise ValueError("unknown workspace skill profile")
+            for key in workspace.profiles:
+                profile_config = self.profiles[key]
+                granted = workspace.skills.get(key, [])
+                if profile_config.preset_skill and profile_config.preset_skill not in granted:
+                    raise ValueError("preset skill requires a workspace grant")
+                if key in workspace.skills and (
+                    not 1 <= len(granted) <= 16
+                    or len(set(granted)) != len(granted)
+                    or profile_config.role
+                    in {"create_embeddings", "semantic_search", "find_similar_jobs"}
+                    or (
+                        not workspace.text_only
+                        and profile_config.role not in {"reasoner", "architect"}
+                    )
+                ):
+                    raise ValueError("invalid skill grant")
             if workspace.mcp:
                 for profile, aliases in workspace.mcp.profiles.items():
                     if (
@@ -616,7 +651,29 @@ class Settings(StrictModel):
                 ):
                     raise ValueError("provider backoff requires allowed automatic endpoints")
             self.check_overflow(workspace)
+        names = {
+            skill
+            for ws in self.workspaces.values()
+            for group in ws.skills.values()
+            for skill in group
+        }
+        if len(names) > 256:
+            raise ValueError("too many granted skills")
+        root = None
+        if self.skills_dir:
+            base = (info.context or {}).get("base", Path.cwd())
+            root = base / Path(self.skills_dir).expanduser()
+            resolved = root.resolve()
+            for ws in self.workspaces.values():
+                if ws.path:
+                    checkout = (base / Path(ws.path).expanduser()).resolve()
+                    if resolved.is_relative_to(checkout) or checkout.is_relative_to(resolved):
+                        raise ValueError("keep skills outside repository workspaces")
+        self._skills = {name: load_skill(name, root) for name in sorted(names)}
         return self
+
+    def skill(self, name: str) -> Skill:
+        return self._skills[name]
 
     def check_overflow(self, workspace: Workspace) -> None:
         primary = [self.endpoints[name] for name in workspace.endpoints]
@@ -651,6 +708,7 @@ class Settings(StrictModel):
         # Ignore mapping order but preserve the workspace overflow preference list.
         policy = self.model_dump(
             exclude={
+                "skills_dir",
                 "state_dir",
                 "remote",
                 "postgres_dsn_env",
@@ -659,6 +717,8 @@ class Settings(StrictModel):
                 "worker_runners",
             }
         )
+        if self._skills:
+            policy["skill_versions"] = {k: v.version for k, v in self._skills.items()}
         if not policy["profile_sandbox"]:
             del policy["profile_sandbox"]
         if not policy["profiles"]:
@@ -716,6 +776,8 @@ class Settings(StrictModel):
             if not workspace["local_recovery"]:
                 del workspace["local_recovery"]
             for key in (
+                "skills",
+                "skill_endpoints",
                 "profiles",
                 "session_turns",
                 "provider_backoff",
@@ -754,7 +816,7 @@ def is_image_id(image: str) -> bool:
 def load_settings(path: Path) -> Settings:
     path = path.resolve(strict=True)
     with path.open("rb") as stream:
-        settings = Settings.model_validate(tomllib.load(stream))
+        settings = Settings.model_validate(tomllib.load(stream), context={"base": path.parent})
     settings.state_dir = str((path.parent / Path(settings.state_dir).expanduser()).resolve())
     if settings.remote:
         for field in ("tls_cert", "tls_key"):

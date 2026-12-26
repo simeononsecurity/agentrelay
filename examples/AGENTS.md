@@ -9,6 +9,10 @@ Use the configured AgentRelay MCP server for bounded, independent assignments. K
 3. Call `recommend_delegation` with the workspace, category and estimated input and output tokens. Check `get_workspace_budget` before parallel or costly work. A recommendation reserves no capacity. Unknown cost does not mean free.
 4. Prefer automatic routing within approved boundaries. For a required model, verify and supply both endpoint and model. Never relax privacy, spend, evidence or capability requirements to get a route.
 
+## Select a worker skill
+
+Check `list_agent_profiles` and `list_available_skills` for the chosen workspace and profile. Use `recommend_skills` for suggestions. Choose only relevant procedures. A preset profile already selects its named skill. For a reproducible review, use `get_skill_details` and pin all selected versions in `assignment.skill_versions`. Use `assignment.skills` with `submit_profile_job`, `submit_tool_enabled_job` or a permanent built-in repository job. Pass `assignment.skill_variant="compact"` for a short checklist. Confirm the returned routing versions. Skills grant no additional access. Supply evidence and required tool inputs separately.
+
 ## Submit and verify
 
 - For repository inspection, verify the revision and file scope. Use `category="coding"` without a profile and `submit_workspace_job` with `mode="inspect"`. Check `get_repository_grant` and supply `grant_id` for temporary checkouts. Never substitute an unrelated checkout.

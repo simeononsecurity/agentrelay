@@ -112,7 +112,12 @@ state_dir = {json.dumps(str(state))}
 base_url = "https://provider.invalid/v1"
 [endpoints.test.models.fixture]
 
+[profiles.checker]
+role = "architect"
+
 [workspaces.demo]
+profiles = ["checker"]
+skills.checker = ["code-review"]
 path = {json.dumps(str(repo))}
 endpoints = ["test"]
 include = ["marker.txt"]
@@ -136,6 +141,7 @@ can_submit = true
     def provider(request):
         body = json.loads(request.content)
         messages = body["messages"]
+        assert "Prioritize concrete defects" in messages[0]["content"]
         if messages[-1]["role"] == "tool":
             assert MARKER in messages[-1]["content"]
             return completion(MARKER)
@@ -174,9 +180,19 @@ can_submit = true
                         "demo"
                     ]
                     assert workspaces.structuredContent["result"][0]["commit"] == commit
+                    available = await session.call_tool(
+                        "list_available_skills", {"workspace": "demo", "profile": "checker"}
+                    )
+                    assert not available.isError
+                    assert available.structuredContent["result"][0]["name"] == "code-review"
                     queued = await session.call_tool(
                         "submit_workspace_job",
-                        {"task": "Read marker.txt.", "workspace": "demo", "mode": "inspect"},
+                        {
+                            "task": "Read marker.txt.",
+                            "workspace": "demo",
+                            "mode": "inspect",
+                            "assignment": {"profile": "checker", "skills": ["code-review"]},
+                        },
                     )
                     assert not queued.isError, queued.content
                     assert queued.structuredContent["commit"] == commit

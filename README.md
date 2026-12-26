@@ -2,7 +2,7 @@
 
 Delegate code reviews, research and other tasks to multiple model endpoints through one MCP server. Each workspace sets which files, models and tools an agent has permission to use.
 
-[Quick start](#quick-start) · [Agent instructions and skills](#agent-instructions-and-skills) · [Upgrade to 0.11.0](#upgrade-to-0110) · [Dashboard](#dashboard) · [Demos](#demos) · [MCP tools](#mcp-tools) · [Docker](docs/mcp-container.md) · [Release notes](docs/releases.md) · [Latest release](https://github.com/simeononsecurity/agentrelay/releases/latest)
+[Quick start](#quick-start) · [Agent instructions and skills](#agent-instructions-and-skills) · [Upgrade to 0.12.0](#upgrade-to-0120) · [Dashboard](#dashboard) · [Demos](#demos) · [MCP tools](#mcp-tools) · [Docker](docs/mcp-container.md) · [Release notes](docs/releases.md) · [Latest release](https://github.com/simeononsecurity/agentrelay/releases/latest)
 
 [![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/simeononsecurity/agentrelay)
 
@@ -84,17 +84,19 @@ Merge [the example AGENTS.md](examples/AGENTS.md) into your project instructions
 | [Research with required evidence](examples/skills/agentrelay-research/SKILL.md) | Check a procedure against the approved [manuals connector](docs/delegated-tools.md#configure-one-lookup). |
 | [Delegation audit](examples/skills/agentrelay-audit/SKILL.md) | Compare three days of work, tests and skipped assignments. |
 
-## Upgrade to 0.11.0
+## Upgrade to 0.12.0
 
-**Database migration required.** Drain jobs, stop the old services and back up configuration and state. Start the new worker first to migrate to schema 7. Upgrade the MCP listener and dashboard to the same build. Refresh your client's MCP tools. Restore the backup before rolling back to an older version.
+[Worker skills](docs/worker-skills.md) add a reusable checklist to a delegated assignment. Start with `opsec-review`, `code-review` or `research-verification`. Grant each skill to a workspace and profile, then select by name. Existing profiles keep their current behavior.
 
-| Change | How to use |
-| --- | --- |
-| [Skip reasons and retries](docs/service-operations.md#skip-reasons-and-retries) | Report unavailable pins, busy routes, missing capabilities and connectivity failures separately. Reuse an opaque assignment ID across resumed turns. |
-| [Dashboard](#dashboard) | Open **Skips** for counts by reason and orchestrator. Older reports appear under Unclassified. |
-| [Client examples](#agent-instructions-and-skills) | Start with the sample instructions and choose skills for your workflow. |
+```sh
+agentrelay skill-init check-units --directory ../private-skills
+# Edit SKILL.md and add the workspace grant before validating.
+agentrelay check-skills
+```
 
-[Upgrade guide](docs/release-0.11.md#upgrade) · [Earlier profile sandbox security update](docs/release-0.10.md#profile-sandbox-security-update) · [Example settings](agentrelay.example.toml)
+Schema 7 stays unchanged from 0.11.0. Upgrade the worker, listener and dashboard together. Refresh MCP discovery.
+
+[Upgrade guide](docs/release-0.12.md#upgrade) · [Create a skill](docs/worker-skills.md#add-a-private-skill) · [Example settings](agentrelay.example.toml)
 
 ## Dashboard
 
@@ -202,6 +204,7 @@ For a first text task, choose a text-only workspace with `list_allowed_workspace
 | --- | --- |
 | [Check load and recent failures](docs/profiles.md#health-before-routing) | `list_inference_models` with a workspace. Inspect `broker_health`, `gpu_admission` and `workspace_health`. |
 | Find a route | Pass `category` and optional `complexity` to `recommend_delegation`. Check the model catalog with `check_inference_endpoint`. |
+| [Select and measure worker skills](docs/worker-skills.md) | `list_available_skills`, `get_skill_details`, `recommend_skills`, `get_skill_performance` |
 | Choose a role and delegate | `list_agent_profiles`, `submit_profile_job` |
 | [Preview and use profile tools](docs/delegated-tools.md) | `list_available_tools`, `get_tool_permissions`, `request_tool_access`, `submit_tool_enabled_job` |
 | Check delegated calls | Inspect `empty_pause_until` in `get_mcp_health`. Verify required lookups with `get_job_tool_history` and review totals with `get_tool_usage_report`. |
@@ -219,7 +222,7 @@ Use a stable `request_id` for safe submission retries. For tool-free text jobs, 
 `submit_text_completion` locally or with an approved [text-only workspace](docs/service-operations.md#text-only-delegation).
 Use [`record_delegation_skip`](docs/service-operations.md#delegation-reports) once per skipped assignment. Reuse its opaque ID across resumed turns. Open **Skips** on the dashboard or read `get_delegation_report` for reasons grouped by orchestrator.
 
-Add `--canonical-only` after `mcp` or `mcp-http` to advertise 36 tools. The default retains 13 compatibility aliases. [Recover a submission](docs/release-0.4.md#recover-a-lost-reply)
+Add `--canonical-only` after `mcp` or `mcp-http` to advertise 40 tools. The default retains 13 compatibility aliases. [Recover a submission](docs/release-0.4.md#recover-a-lost-reply)
 
 </details>
 

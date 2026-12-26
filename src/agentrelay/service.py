@@ -78,6 +78,12 @@ class Relay:
                     raise RelayError("OpenCode proposals require at least one configured check")
             allowed = self.settings.endpoints.keys() & set(workspace.endpoints)
             policy = workspace.mcp
+            if (
+                workspace.skill_endpoints
+                and request.assignment
+                and (request.assignment.skills or (profile and profile.preset_skill))
+            ):
+                allowed &= set(workspace.skill_endpoints)
             if needs_embeddings:
                 allowed = allowed & {workspace.embedding_endpoint}
             requires_prices = workspace.budget.daily_spend_micros is not None

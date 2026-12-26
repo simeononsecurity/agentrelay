@@ -354,3 +354,39 @@ def test_recovery_across_workers(postgres, tmp_path):
 
     first, second = postgres
     asyncio.run(exercise_recovery(setup(tmp_path, first), observer=second))
+
+
+def test_postgres_skill_metrics(postgres, tmp_path):
+    from test_profiles import execute, job
+    from test_skills import configured
+
+    from agentrelay.skills import performance
+
+    store, _ = postgres
+    relay = Relay(Settings.model_validate(configured(tmp_path)), store)
+
+    async def verify():
+        req = job(skills=["code-review"])
+        submitted = await relay.submit(req, owner="one")
+        result = await execute(relay, submitted, lambda request: completion("done"))
+        assert result.status == "succeeded", result.error
+
+        def report(owner):
+            return performance(
+                store,
+                "general",
+                "reasoner",
+                7,
+                "work",
+                owner=owner,
+                operator=False,
+                allowed={"code-review"},
+            )
+
+        assert not report("two")
+        (row,) = report("one")
+        assert row.samples == row.succeeded == 1
+        assert row.average_skill_tokens_estimate > 0
+        assert row.skill_versions == result.routing.skill_versions
+
+    asyncio.run(verify())

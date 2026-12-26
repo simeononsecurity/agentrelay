@@ -82,7 +82,17 @@ class ToolRequest(StrictModel):
     dynamic: bool = False
 
 
+SkillDigest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+SkillVariant = Literal["compact", "full"]
+
+
 class Assignment(StrictModel):
+    skills: list[Name] = Field(default_factory=list, max_length=3, exclude_if=lambda v: not v)
+    skill_versions: dict[Name, SkillDigest] = Field(
+        default_factory=dict, max_length=3, exclude_if=lambda v: not v
+    )
+    skill_variant: SkillVariant | None = Field(default=None, exclude_if=lambda v: v is None)
+
     mcp: ToolRequest | None = Field(default=None, exclude_if=lambda v: v is None)
     texts: EmbeddingTexts | None = Field(default=None, exclude_if=lambda v: v is None)
     top_k: TopK | None = Field(default=None, exclude_if=lambda v: v is None)
@@ -141,11 +151,14 @@ class JobRequest(StrictModel):
                 self.mode not in {"inspect", "propose"}
                 or self.grant_id
                 or self.runner != "builtin"
-                or not self.assignment.mcp
-                or set(self.assignment.model_dump(exclude_none=True)) != {"profile", "mcp"}
+                or not (self.assignment.mcp or self.assignment.skills)
+                or set(self.assignment.model_dump(exclude_none=True))
+                - {"profile", "mcp", "skills", "skill_versions", "skill_variant"}
             )
         ):
-            raise ValueError("repository lookups require a built-in job with only profile and mcp")
+            raise ValueError(
+                "repository lookups require a built-in job with only profile and mcp or skills"
+            )
         if self.grant_id and (self.mode != "inspect" or self.runner != "builtin"):
             raise ValueError("temporary grants permit only built-in inspection")
         if self.workspace is None and self.mode != "complete":
@@ -247,6 +260,11 @@ class Retry(BaseModel):
 
 
 class RouteDecision(BaseModel):
+    skill_versions: dict[Name, SkillDigest] = Field(
+        default_factory=dict, exclude_if=lambda v: not v
+    )
+    skill_variant: SkillVariant | None = Field(default=None, exclude_if=lambda v: v is None)
+    skill_input_tokens_estimate: int = Field(default=0, exclude_if=lambda v: not v)
     complexity: Complexity | None = None
     output_limit: int | None = None
     continuations: int = 0

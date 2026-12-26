@@ -7,7 +7,7 @@ from mcp.server.fastmcp import Context, FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from . import __version__, grants, profiles, tool_access
+from . import __version__, grants, profiles, skills, tool_access
 from .batches import BatchId, BatchItem, BatchReport, BatchRequest, BatchService
 from .config import Complexity, ModelId, Name
 from .controls import BudgetStatus, budget_status
@@ -400,6 +400,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
     ) -> JobDetail:
         """Inspect or propose a patch. Temporary workspaces require grant_id and inspect mode.
 
+        For approved review skills use assignment.profile and assignment.skills.
         For public lookups on a permanent built-in job, pass assignment.profile and
         assignment.mcp with caller-approved public inputs.
         """
@@ -433,6 +434,49 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         """List permitted roles, sources, attachments, approved MCP tools and history limits."""
         authorize("list_agent_profiles", workspace=workspace, scoped=True)
         return profiles.catalog(relay.settings, workspace)
+
+    def skill_catalog(action, workspace, profile):
+        client = authorize(action, workspace=workspace, scoped=True, right="submit")
+        return client, skills.catalog(relay.settings, workspace, profile)
+
+    @register("list_available_skills", READ_LOCAL)
+    def list_available_skills(workspace: Name, profile: Name) -> list[skills.SkillInfo]:
+        """List approved procedures and versions. Select up to three in assignment.skills."""
+        return skill_catalog("list_available_skills", workspace, profile)[1]
+
+    @register("get_skill_details", READ_LOCAL)
+    def get_skill_details(workspace: Name, profile: Name, skill: Name) -> skills.SkillInfo:
+        """Read metadata, version and token estimates without disclosing instruction text."""
+        _, items = skill_catalog("get_skill_details", workspace, profile)
+        for item in items:
+            if item.name == skill:
+                return item
+        raise RelayError("skill unavailable for this profile")
+
+    @register("recommend_skills", READ_LOCAL)
+    def recommend_skills(workspace: Name, profile: Name, task: Task) -> list[skills.SkillInfo]:
+        """Match task keywords locally against approved names and descriptions. Advice only."""
+        _, items = skill_catalog("recommend_skills", workspace, profile)
+        return skills.recommend(items, task)
+
+    @register("get_skill_performance", READ_LOCAL)
+    def get_skill_performance(
+        workspace: Name, profile: Name, days: ReportDays = 7, purpose: Purpose = "work"
+    ) -> list[skills.Performance]:
+        """Compare up to 100 model and skill cohorts. Empty versions denote no skill.
+        Counts completed runs, not answer correctness. Request tests separately.
+        """
+        client, items = skill_catalog("get_skill_performance", workspace, profile)
+        return skills.performance(
+            relay.store,
+            workspace,
+            profile,
+            days,
+            purpose,
+            owner=owner_for(client, workspace),
+            operator=client is None,
+            allowed={i.name for i in items},
+        )
 
     @register("list_available_tools", READ_LOCAL)
     def list_available_tools(workspace: Name, profile: Name) -> list[tool_access.ToolInfo]:
@@ -519,6 +563,8 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         Researcher sends public_query to the approved source. Document accepts document_text
         or pdf_base64. Analyst processes numeric values. Reviewer critiques review_text.
         Vision takes image_base64 (one PNG or JPEG up to 2 MB) on a vision-enabled model.
+        Call list_available_skills before setting assignment.skills. Optional skill_variant
+        is compact or full. Pin every selected version in assignment.skill_versions or omit.
         Architect and reasoner use task alone. To continue, set assignment.parent_job_id,
         reuse the profile and purpose. Automatic routes inherit the parent endpoint and model.
         For opt-in routes pin both again. Attachments are not replayed.

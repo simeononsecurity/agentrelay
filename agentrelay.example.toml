@@ -1,3 +1,5 @@
+# For custom worker skills, use a private directory outside the checkout.
+# skills_dir = "../private-skills"
 state_dir = ".agentrelay"
 max_active = 4
 max_queue = 100
@@ -68,6 +70,8 @@ context_tokens = 32768
 # retry_prepared_inputs = true
 # text_only = true
 # profiles = ["critic"]
+# skills.critic = ["opsec-review", "code-review", "research-verification"]
+# skill_endpoints = ["local"]
 # session_turns = 4
 # endpoints = ["local"]
 # retention_days = 1

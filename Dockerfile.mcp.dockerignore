@@ -7,3 +7,6 @@
 !src/agentrelay/
 !src/agentrelay/**/*.py
 !src/agentrelay/web/*
+!src/agentrelay/builtin_skills/
+!src/agentrelay/builtin_skills/*/
+!src/agentrelay/builtin_skills/*/SKILL.md

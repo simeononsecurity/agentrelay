@@ -11,7 +11,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from . import grants
+from . import grants, skill_files
 from .batches import BatchRequest, BatchService
 from .config import load_settings
 from .controls import budget_status
@@ -36,6 +36,10 @@ def parse_args() -> argparse.Namespace:
         listener.add_argument(
             "--canonical-only", action="store_true", help="omit compatibility tool aliases"
         )
+    init = commands.add_parser("skill-init", help="create a private instruction-only skill")
+    init.add_argument("name")
+    init.add_argument("--directory", type=Path)
+    commands.add_parser("check-skills", help="validate grants and show loaded skill versions")
     grant = commands.add_parser("grant-repository", help="replace a temporary inspection grant")
     grant.add_argument("workspace")
     grant.add_argument("root", type=Path)
@@ -238,7 +242,26 @@ def main() -> None:
     logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
     store = None
     try:
+        if args.command == "skill-init":
+            try:
+                path = skill_files.scaffold(
+                    args.directory or args.config.parent / "skills", args.name
+                )
+            except ValueError as exc:
+                raise RelayError(str(exc)) from None
+            print(
+                f"Created {path}. Edit SKILL.md, set skills_dir and grant {args.name} to a profile."
+            )
+            raise SystemExit(0)
         settings = load_settings(args.config)
+        if args.command == "check-skills":
+            if not any(ws.skills for ws in settings.workspaces.values()):
+                print("No worker skills granted.")
+            for name, ws in settings.workspaces.items():
+                for profile, granted in ws.skills.items():
+                    for skill in granted:
+                        print(name, profile, skill, settings.skill(skill).version)
+            raise SystemExit(0)
         if args.command == "sync-snapshot":
             from .sync import follow
 
