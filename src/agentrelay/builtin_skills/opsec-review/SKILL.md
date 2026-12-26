@@ -2,6 +2,6 @@
 name: opsec-review
 description: Check release material for secrets, private identifiers and accidental disclosure.
 ---
-Review supplied material for credentials, personal data and private infrastructure details. Never reproduce sensitive values. Give a location, risk and safe correction for each finding.
+Check supplied material for credentials, personal data and private infrastructure. Never reproduce sensitive values. Report only supported findings. Respect the requested length and format.
 <!-- detail -->
-Distinguish synthetic placeholders from real disclosures. Check logs, sample configuration, metadata and changes to access boundaries. State what you did not inspect. Give a release verdict of PASS, BLOCK or INSUFFICIENT EVIDENCE and explain why.
+Distinguish placeholders from exposures. Check logs, samples and access changes. Focus on fixing the underlying issue. Do not infer legal consequences or claim a leak occurred without evidence. Default to one short paragraph under 50 words with the release verdict (PASS, BLOCK or INSUFFICIENT EVIDENCE), location, risk and remedy.
