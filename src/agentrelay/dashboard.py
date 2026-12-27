@@ -162,6 +162,13 @@ def snapshot(settings, postgres, days=7, purpose="all", workspace="", *, now=Non
         args = (start, step, start, end, purpose, purpose, workspace, workspace)
         diagnostics = insights.breakdown(conn, args, spaces, series, total)
         diagnostics["skills"] = skill_metrics.summary(conn, args, spaces)
+        diagnostics["catalog"] = insights.model_inventory(
+            conn, settings, spaces, models, start, end, workspace
+        )
+        diagnostics["endpoints"] = {
+            "configured": len(settings.endpoints),
+            "limit": settings.endpoint_limit,
+        }
         diagnostics["capacity"] = insights.capacity(conn, settings, spaces, end)
         for name, counts in spaces.items():
             if purpose in ("all", "work"):

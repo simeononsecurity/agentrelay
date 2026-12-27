@@ -12,6 +12,11 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationInfo, 
 from .remote_config import RemoteConfig, canonical_origin
 from .skill_files import Skill, load_skill
 
+MAX_ENDPOINTS = 512
+MAX_MODELS = 100
+Billing = Literal["metered", "subscription"]
+ProviderLabel = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,62}$")]
+
 Name = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_-]{0,62}$")]
 ArgumentName = Annotated[str, Field(pattern=r"^[a-zA-Z_][a-zA-Z0-9_.-]{0,127}$")]
 ModelId = Annotated[str, Field(min_length=1, max_length=160)]
@@ -79,6 +84,11 @@ class GpuAdmission(StrictModel):
 
 
 class Endpoint(StrictModel):
+    provider: ProviderLabel | None = None
+    local: bool = False
+    public_only: bool = False
+    billing: Billing | None = None
+    require_model_pin: bool = False
     broker_health_urls: dict[Name, Annotated[str, Field(max_length=2048)]] = Field(
         default_factory=dict, max_length=16
     )
@@ -99,11 +109,13 @@ class Endpoint(StrictModel):
     max_output_tokens: int = Field(default=2048, ge=128, le=32768)
     max_request_bytes: int = Field(default=100_000, ge=8192, le=1_000_000)
     openai_token_field: Literal["max_tokens", "max_completion_tokens"] = "max_tokens"
-    models: dict[ModelId, ModelConfig] = Field(min_length=1, max_length=100)
+    models: dict[ModelId, ModelConfig] = Field(min_length=1, max_length=MAX_MODELS)
     openai_stream_usage: bool = False
 
     @model_validator(mode="after")
     def check_url(self) -> "Endpoint":
+        if self.require_model_pin and self.selection != "explicit":
+            raise ValueError("require_model_pin requires explicit selection")
         for address in self.broker_health_urls.values():
             probe = urlsplit(address)
             if (
@@ -330,14 +342,14 @@ class MCPTool(StrictModel):
 
 class MCPPolicy(StrictModel):
     profiles: dict[Name, list[Name]] = Field(min_length=1, max_length=64)
-    models: dict[Name, list[ModelId]] = Field(min_length=1, max_length=32)
+    models: dict[Name, list[ModelId]] = Field(min_length=1, max_length=MAX_ENDPOINTS)
     max_calls: int = Field(default=3, ge=1, le=8)
     max_seconds: float = Field(default=45, ge=1, le=180)
     result_chars: int = Field(default=4000, ge=256, le=12000)
 
 
 class ProviderBackoff(StrictModel):
-    fallback_endpoints: list[Name] = Field(min_length=1, max_length=32)
+    fallback_endpoints: list[Name] = Field(min_length=1, max_length=MAX_ENDPOINTS)
     samples: int = Field(default=3, ge=2, le=20)
     window_s: int = Field(default=86400, ge=60, le=604800)
     pause_s: int = Field(default=3600, ge=10, le=86400)
@@ -348,10 +360,10 @@ class Workspace(StrictModel):
         default_factory=dict, max_length=64
     )
     skills: dict[Name, list[Name]] = Field(default_factory=dict, max_length=32)
-    skill_endpoints: list[Name] | None = Field(default=None, min_length=1, max_length=32)
+    skill_endpoints: list[Name] | None = Field(default=None, min_length=1, max_length=MAX_ENDPOINTS)
     retry_prepared_inputs: bool = False
     adaptive_min_samples: int = Field(default=5, ge=3, le=100)
-    local_recovery: list[Name] = Field(default_factory=list, max_length=32)
+    local_recovery: list[Name] = Field(default_factory=list, max_length=MAX_ENDPOINTS)
     mcp: MCPPolicy | None = None
     embedding_endpoint: Name | None = None
     provider_backoff: ProviderBackoff | None = None
@@ -364,7 +376,7 @@ class Workspace(StrictModel):
     temporary: bool = False
     text_only: bool = False
     path: str | None = None
-    endpoints: list[Name] = Field(min_length=1, max_length=32)
+    endpoints: list[Name] = Field(min_length=1, max_length=MAX_ENDPOINTS)
     overflow: Overflow | None = None
     include: list[str] = Field(default_factory=list, max_length=64)
     exclude: list[str] = Field(default_factory=list, max_length=64)
@@ -452,6 +464,7 @@ class SkillSource(StrictModel):
 
 
 class Settings(StrictModel):
+    endpoint_limit: int = Field(default=128, ge=1, le=MAX_ENDPOINTS)
     skill_sources: dict[Name, SkillSource] = Field(default_factory=dict, max_length=32)
     skills_dir: str | None = Field(default=None, min_length=1, max_length=1024)
     _skills: dict[str, Skill] = PrivateAttr(default_factory=dict)
@@ -464,23 +477,28 @@ class Settings(StrictModel):
     max_turns: int = Field(default=12, ge=1, le=40)
     max_runtime_s: float = Field(default=600, gt=0, le=3600)
     cooldown_s: float = Field(default=10, ge=0, le=300)
-    endpoints: dict[Name, Endpoint] = Field(min_length=1, max_length=32)
+    endpoints: dict[Name, Endpoint] = Field(min_length=1, max_length=MAX_ENDPOINTS)
     sandbox: Sandbox | None = None
     profile_sandbox: Sandbox | None = None
     remote: RemoteConfig | None = None
     postgres_dsn_env: EnvName | None = None
-    worker_endpoints: list[Name] | None = Field(default=None, max_length=32)
+    worker_endpoints: list[Name] | None = Field(default=None, max_length=MAX_ENDPOINTS)
     worker_workspaces: list[Name] | None = Field(default=None, max_length=64)
     worker_runners: list[Literal["builtin", "opencode"]] = Field(
         default_factory=lambda: ["builtin", "opencode"],
         min_length=1,
         max_length=2,
     )
-    pools: dict[Name, Pool] = Field(default_factory=dict, max_length=32)
+    pools: dict[Name, Pool] = Field(default_factory=dict, max_length=128)
     workspaces: dict[Name, Workspace] = Field(default_factory=dict, max_length=64)
 
     @model_validator(mode="after")
     def check_links(self, info: ValidationInfo) -> "Settings":
+        if len(self.endpoints) > self.endpoint_limit:
+            raise ValueError("configured endpoints exceed endpoint_limit")
+        for workspace in self.workspaces.values():
+            if len(workspace.endpoints) > self.endpoint_limit:
+                raise ValueError("workspace endpoints exceed endpoint_limit")
         for alias, tool in self.mcp_tools.items():
             if tool.server not in self.mcp_servers or tool.constants.keys() & tool.bindings.keys():
                 raise ValueError("invalid MCP tool server or conflicting argument bindings")
@@ -738,6 +756,7 @@ class Settings(StrictModel):
         # Ignore mapping order but preserve the workspace overflow preference list.
         policy = self.model_dump(
             exclude={
+                "endpoint_limit",
                 "skill_sources",
                 "skills_dir",
                 "state_dir",
@@ -768,6 +787,11 @@ class Settings(StrictModel):
         if policy["sandbox"] is None:
             del policy["sandbox"]
         for endpoint in policy["endpoints"].values():
+            # Labels describe operator policy. Only pin enforcement changes admission.
+            for field in ("provider", "local", "public_only", "billing"):
+                del endpoint[field]
+            if not endpoint["require_model_pin"]:
+                del endpoint["require_model_pin"]
             if not endpoint["broker_health_urls"]:
                 del endpoint["broker_health_urls"]
             if endpoint["adaptive_output_tokens"] is None:

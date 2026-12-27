@@ -9,7 +9,7 @@ from pydantic import Field
 
 from . import __version__, grants, profiles, skills, tool_access
 from .batches import BatchId, BatchItem, BatchReport, BatchRequest, BatchService
-from .config import Complexity, ModelId, Name
+from .config import MAX_ENDPOINTS, MAX_MODELS, Complexity, ModelId, Name
 from .controls import BudgetStatus, budget_status
 from .delegation import (
     DelegationReport,
@@ -196,7 +196,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
     @register("list_inference_models", READ_LOCAL)
     def list_models(
         endpoint: Name | None = None,
-        offset: Annotated[int, Field(ge=0, le=3200)] = 0,
+        offset: Annotated[int, Field(ge=0, le=MAX_ENDPOINTS * MAX_MODELS)] = 0,
         limit: Annotated[int, Field(ge=1, le=100)] = 50,
         workspace: Name | None = None,
     ) -> list[RouteInfo]:
@@ -208,6 +208,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
 
         Compare pricing in USD microdollars per million tokens. Null means unknown.
         Reference prices are for comparison only. Explicit routes require an endpoint pin.
+        When require_model_pin is true, pin both endpoint and model. Respect public_only.
         Overflow routes are scheduler-only. Only vision=true accepts image profile jobs.
         Non-null embedding_dimensions marks embedding-only models. Never use them for chat.
         Check workspace scope, overflow rules and context first.
@@ -216,7 +217,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         client = authorize(
             "list_inference_models", workspace=workspace, scoped=workspace is not None
         )
-        routes = relay.model_catalog()
+        endpoints = overflow = None
         scopes = client.workspaces if client else relay.settings.workspaces.keys()
         if workspace is not None:
             if workspace not in scopes:
@@ -230,18 +231,14 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
                 if (policy := relay.settings.workspaces[name].overflow)
                 for model in policy.models
             }
-            routes = [
-                route
-                for route in routes
-                if route.endpoint in endpoints or (route.endpoint, route.model) in overflow
-            ]
-        # Assess before filtering so a fallback has the same advice on every page.
-        catalog_health(
-            relay.store, relay.settings, routes, {w: owner_for(client, w) for w in scopes}
+        routes = relay.model_catalog(
+            endpoint=endpoint, grants=endpoints, overflow=overflow, offset=offset, limit=limit
         )
-        if endpoint is not None:
-            routes = [route for route in routes if route.endpoint == endpoint]
-        return routes[offset : offset + limit]
+        if routes:
+            catalog_health(
+                relay.store, relay.settings, routes, {w: owner_for(client, w) for w in scopes}
+            )
+        return routes
 
     discovery_slots = asyncio.Semaphore(4)
 

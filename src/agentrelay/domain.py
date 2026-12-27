@@ -3,11 +3,13 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, Field, computed_field, field_validator, model_validator
 
 from .config import (
+    Billing,
     Complexity,
     ModelId,
     ModelPricing,
     Name,
     Overflow,
+    ProviderLabel,
     SelectionMode,
     Source,
     StrictModel,
@@ -398,6 +400,11 @@ class ModelHealth(BaseModel):
 
 
 class RouteInfo(BaseModel):
+    provider: ProviderLabel | None = None
+    local: bool = False
+    public_only: bool = False
+    billing: Billing | None = None
+    require_model_pin: bool = False
     preferred_for: Complexity | None = None
     broker_health: dict[Name, Literal["ready", "busy", "down", "unknown"]] = Field(
         default_factory=dict

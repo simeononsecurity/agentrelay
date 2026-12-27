@@ -39,6 +39,12 @@
   </section>
   <p id="error" role="alert" hidden></p>
   <div id="view" hidden>
+    <div class="inventory-bar">
+      <label for="endpoint-meter">Endpoint slots</label>
+      <progress id="endpoint-meter"></progress>
+      <span id="endpoint-count"></span>
+      <button id="open-catalog">Browse models</button>
+    </div>
     <section class="summary panel" id="summary" aria-label="Key metrics"></section>
     <section class="targets" id="stages" aria-label="Success by stage"></section>
     <section class="targets" id="targets" aria-label="Reliability targets"></section>
@@ -55,7 +61,8 @@
     <section class="panel details">
       <nav aria-label="Breakdown">
         <button data-view="workspaces" aria-pressed="true">Workspaces</button>
-        <button data-view="models" aria-pressed="false">Models</button>
+        <button data-view="models" aria-pressed="false">Model activity</button>
+        <button data-view="catalog" aria-pressed="false">Model catalog</button>
         <button data-view="skills" aria-pressed="false">Skills</button>
         <button data-view="errors" aria-pressed="false">Errors</button>
         <button data-view="skips" aria-pressed="false">Skips</button>
@@ -68,12 +75,23 @@
         <button data-view="clients" aria-pressed="false">Clients</button>
         <button data-view="tasks" aria-pressed="false">Tasks</button>
       </nav>
+      <div id="catalog-controls" hidden>
+        <div class="catalog-row">
+          <input type="search" id="catalog-search" aria-label="Search model catalog" placeholder="Search models, endpoints, providers or badges">
+          <label><input type="checkbox" id="unused"> Unused only</label>
+          <span id="matches" role="status"></span>
+          <button id="previous">Previous</button><button id="next">Next</button>
+        </div>
+        <small>Jobs follow the filters above. Last work inference and test jobs use the selected period across job purposes. Catalog checks cover the whole endpoint.</small>
+      </div>
       <div id="skill-summary" hidden></div>
       <div id="table" tabindex="0" role="region" aria-label="Breakdown table"></div>
     </section>
     <section class="accounting" id="accounting" aria-label="Work and costs"></section>
     <details><summary>How metrics work</summary>
       <p>Jobs count by submission time in rolling UTC intervals. Success rate uses successful and failed jobs only. Cancelled and interrupted jobs remain in totals. Activity shows outcomes for each interval. Running and queued counts use the selected filters. Model usage counts assigned jobs.</p>
+      <p>Endpoint slots count server configurations across all workspaces. Models on one endpoint share a slot. The catalog groups configured routes by provider. Unused means zero assigned jobs for your filters. Badges reflect operator labels. Public only requires callers to supply public data.</p>
+      <p>Last work inference shows the finish time of the latest work job with a completed response, even if a later check failed. Last test shows the latest test or evaluation with a model request. Catalog checks query model listings without inference. Partial means one or more configured IDs were missing. A blank time means no qualifying record in this period.</p>
       <p>Delegation rate divides work jobs by work jobs plus reported skips. Skips show self-reported reasons by orchestrator for work only. Older reports appear under Unclassified. The workspace filter refers to the reporting workspace. Tests include evaluations. MCP health uses observed calls during the window. An idle tool has no health signal. Times are averages. Cost and savings estimates use recorded rates and token counts. Savings compare reference cost with estimated spend for matched jobs only.</p>
       <p>Retrieval counts successful MCP lookups by call time. Inference counts jobs with a recorded model request and a completed response, including answers which later failed checks. Retries count once. Verified answers count only jobs with recorded checks, and require every check to pass. Unchecked answers have no verification score.</p>
       <p>First attempt excludes recovered successes from wins. Timeouts count jobs with at least one timeout. Reliability counts final successes and model or provider failures, including failed first attempts. Latency percentiles use recorded inference requests, including errors. Empty evidence and policy blocks still fail the job.</p>

@@ -96,6 +96,7 @@ class Relay:
                 config.selection == "auto"
                 or (config.selection == "explicit" and request.endpoint == name)
             )
+            if not config.require_model_pin or request.model is not None
             for model, model_config in sorted(config.models.items())
             if (request.model is None or model == request.model)
             and (not use_mcp or (policy and model in policy.models.get(name, [])))
@@ -111,9 +112,32 @@ class Relay:
             )
         ]
 
-    def model_catalog(self) -> list[RouteInfo]:
+    def model_catalog(
+        self,
+        *,
+        endpoint: str | None = None,
+        grants: set[str] | None = None,
+        overflow: set[tuple[str, str]] | None = None,
+        offset: int = 0,
+        limit: int | None = None,
+    ) -> list[RouteInfo]:
+        # Page after filtering grants and before constructing route health objects.
+        from itertools import islice
+
+        entries = (
+            (name, config, model, model_config)
+            for name, config in sorted(self.settings.endpoints.items())
+            if endpoint is None or endpoint == name
+            for model, model_config in sorted(config.models.items())
+            if grants is None or name in grants or (overflow and (name, model) in overflow)
+        )
         return [
             RouteInfo(
+                provider=config.provider,
+                local=config.local,
+                public_only=config.public_only,
+                billing=config.billing,
+                require_model_pin=config.require_model_pin,
                 pricing=model_config.pricing(),
                 endpoint=name,
                 model=model,
@@ -131,8 +155,9 @@ class Relay:
                 embedding_dimensions=model_config.embedding_dimensions,
                 credential_ready=config.key_env is None or bool(config.key()),
             )
-            for name, config in sorted(self.settings.endpoints.items())
-            for model, model_config in sorted(config.models.items())
+            for name, config, model, model_config in islice(
+                entries, offset, None if limit is None else offset + limit
+            )
         ]
 
     def workspaces(self) -> list[WorkspaceInfo]:
@@ -163,9 +188,25 @@ class Relay:
                 raise RelayError("unknown endpoint; use list_models")
             configs = {endpoint: configs[endpoint]}
 
+        slots = asyncio.Semaphore(8)
+
         async def probe_one(name: str, config: Endpoint) -> ProbeInfo:
-            async with endpoint_client(config) as client:
-                return await Provider(client, config).models(name)
+            async with slots, endpoint_client(config) as client:
+                report = await Provider(client, config).models(name)
+            # One completion record per endpoint. Never store upstream IDs or errors.
+            with self.store.connect() as conn:
+                conn.execute(
+                    "INSERT INTO remote_audit(occurred_at,client_id,action,target,outcome,"
+                    "latency_ms,issue) VALUES (?, 'relay', 'catalog_probe', ?, ?, ?, ?)",
+                    (
+                        time.time(),
+                        name,
+                        "succeeded" if report.reachable else "failed",
+                        report.latency_ms,
+                        "missing_models" if report.missing_models else None,
+                    ),
+                )
+            return report
 
         return await asyncio.gather(
             *(probe_one(name, cfg) for name, cfg in sorted(configs.items()))

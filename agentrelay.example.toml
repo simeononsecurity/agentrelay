@@ -4,6 +4,8 @@
 # skill_sources.reviews.path = "examples/worker-skills"
 # skill_sources.reviews.names = ["verify-agent-work", "testing-patterns"]
 state_dir = ".agentrelay"
+# Global endpoint slots and workspace grant limit, independent of concurrent jobs.
+endpoint_limit = 128
 max_active = 4
 max_queue = 100
 max_turns = 12
@@ -12,6 +14,8 @@ cooldown_s = 10
 
 # Use the API root, including /v1. Replace example model IDs with served IDs.
 [endpoints.local]
+provider = "Local backend"
+local = true
 base_url = "http://127.0.0.1:8080/v1"
 protocol = "openai"
 capacity = 2

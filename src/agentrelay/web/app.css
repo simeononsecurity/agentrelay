@@ -82,8 +82,8 @@ progress {appearance:none;display:block;width:100%;border:0;height:7px;backgroun
 progress::-webkit-progress-bar {background:var(--track);border-radius:4px}
 progress::-webkit-progress-value {background:var(--blue);border-radius:4px}
 progress::-moz-progress-bar {background:var(--blue);border-radius:4px}
-nav {gap:23px;padding:0 24px;overflow:auto}
-nav button {height:55px;white-space:nowrap;border-bottom:3px solid transparent;padding:3px 1px 0;font-weight:590;color:var(--sub)}
+nav {gap:0 18px;padding:0 24px;flex-wrap:wrap}
+nav button {height:49px;white-space:nowrap;border-bottom:3px solid transparent;padding:3px 1px 0;font-weight:590;color:var(--sub)}
 nav button:hover,nav button[aria-pressed=true] {border-color:var(--blue);color:var(--blue)}
 #table {overflow:auto;border-radius:0 0 14px 14px}
 table {border-collapse:collapse;white-space:nowrap;width:100%;text-align:right}
@@ -126,12 +126,11 @@ summary {cursor:pointer;width:fit-content}
   .charts section {padding:17px 14px}
   .charts {margin:12px 0;gap:12px}
   #chart {height:190px}
-  nav {padding:0 13px;gap:16px;font-size:13px}
+  nav {padding:0 13px;gap:0 12px;font-size:13px}
   th,td {padding:12px 9px}
   tr>:first-child {padding-left:14px}
   tr>:first-child {position:sticky;left:0;background:var(--surface);min-width:135px;max-width:145px}
   th:first-child {background:var(--head)}
-  nav {gap:12px;flex-wrap:wrap;row-gap:0}
   nav button {height:42px}
   .accounting {display:grid;grid-template-columns:1fr 1fr}
 }
@@ -159,3 +158,32 @@ summary {cursor:pointer;width:fit-content}
 #skill-summary:not([hidden]) {display:grid;grid-template-columns:repeat(4,1fr);gap:18px;padding:20px 24px}
 #skill-summary strong {display:block;font-size:23px;margin:5px 0;font-variant-numeric:tabular-nums}
 @media(max-width:740px) {#skill-summary:not([hidden]) {grid-template-columns:repeat(2,1fr);padding:16px}}
+
+.inventory-bar,.catalog-row {display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.inventory-bar {margin:-5px 0 18px;font-size:13px;color:var(--sub)}
+.inventory-bar label {font-weight:600;color:var(--ink)}
+#endpoint-meter {width:140px;margin:0;background:var(--control)}
+.inventory-bar button,.catalog-row button {color:var(--blue);font-weight:600;border-radius:6px;padding:6px 10px;background:var(--selected)}
+#open-catalog,#matches {margin-left:auto}
+#catalog-controls {border-top:1px solid var(--line);padding:16px 24px}
+.catalog-row {margin-bottom:9px;font-size:13px}
+.catalog-row label {display:flex;align-items:center;gap:5px}
+.catalog-row button:disabled {opacity:.55;cursor:default}
+#catalog-search {width:min(380px,100%);height:38px;padding:0 12px;border:1px solid var(--control);border-radius:8px;color:var(--ink);background:var(--surface);font:inherit}
+#catalog-search:focus-visible {outline:2px solid var(--blue)}
+#unused {accent-color:var(--blue)}
+.catalog .provider {background:var(--track);color:var(--ink);font-size:13px;padding-block:9px}
+.catalog tr>:nth-child(2) {text-align:left}
+.catalog td small {font-size:12px;margin-top:3px}
+.badge {display:inline-block;padding:3px 7px;border-radius:5px;font-size:12px;font-weight:600;margin-right:4px}
+.Public {color:var(--blue);background:var(--selected)}
+.Local {color:var(--jade);background:var(--positive)}
+.Metered {color:var(--warning);background:var(--caution)}
+.Subscription {color:var(--ink);background:var(--track)}
+@media(max-width:620px) {
+  .inventory-bar {gap:8px}
+  #endpoint-meter {width:65px}
+  #catalog-controls {padding:14px}
+  #catalog-search {font-size:16px}
+  .catalog .provider {position:static}
+}

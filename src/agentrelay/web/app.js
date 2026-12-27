@@ -159,12 +159,84 @@ function spark(counts) {
   return box;
 }
 
+const pageSize=50;
+let page=0;
+function eventTime(at, outcome) {
+  if (at==null) return "—";
+  const date=new Date(at*1000);
+  const stamp=el("time",date.toLocaleString(undefined,{
+    month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"
+  }));
+  stamp.dateTime=stamp.title=date.toISOString();
+  if (outcome) stamp.append(el("small",outcome,outcome==="Failed"?"failed":""));
+  return stamp;
+}
+
+function badges(m) {
+  const values=[];
+  if (m.public_only) values.push("Public only");
+  if (m.local) values.push("Local");
+  if (m.billing==="metered") values.push("Metered");
+  if (m.billing==="subscription") values.push("Subscription");
+  return values;
+}
+
+function catalog(view) {
+  const query=$("catalog-search").value.toLowerCase().trim().split(/\s+/);
+  const matches=data.catalog.filter(m=>{
+    if ($("unused").checked && m.jobs) return false;
+    const text=[m.provider,m.model,m.endpoint,m.selection,...badges(m),...m.workspaces]
+      .join(" ").toLowerCase();
+    return query.every(word=>text.includes(word));
+  }).sort((a,b)=>a.provider.localeCompare(b.provider) || a.endpoint.localeCompare(b.endpoint)
+    || a.model.localeCompare(b.model));
+  page=Math.min(page,Math.max(0,Math.ceil(matches.length/pageSize)-1));
+  const start=page*pageSize, end=Math.min(matches.length,start+pageSize);
+  $("matches").textContent=matches.length ? (start+1)+"–"+end+" of "+fmt(matches.length) : "0 results";
+  $("previous").hidden=$("next").hidden=matches.length<=pageSize;
+  $("previous").disabled=!page;
+  $("next").disabled=end>=matches.length;
+  if (!matches.length) {
+    view.replaceChildren(el("p","No models match these filters.","empty"));
+    return;
+  }
+  const grid=el("table",null,"catalog"), head=grid.createTHead().insertRow();
+  for (const name of ["Model / endpoint","Access & billing","Jobs","Last work inference","Last test","Catalog check"]) {
+    head.append(el("th",name));
+  }
+  const labels={succeeded:"Reachable",failed:"Failed",partial:"Partial"};
+  let provider,body;
+  for (const m of matches.slice(start,end)) {
+    if (provider!==m.provider) {
+      provider=m.provider;
+      body=grid.createTBody();
+      const title=el("th",provider,"provider");
+      title.scope="rowgroup";
+      title.colSpan=6;
+      body.insertRow().append(title);
+    }
+    const row=body.insertRow(), model=row.insertCell(), tags=row.insertCell();
+    model.append(m.model,el("small",m.endpoint));
+    model.title=m.workspaces.join(", ") || "No workspace grant";
+    for (const label of badges(m)) tags.append(el("span",label,"badge "+label.split(" ")[0]));
+    tags.append(el("small",m.require_model_pin?"Pin endpoint + model":
+      m.selection==="explicit"?"Pin endpoint":m.selection==="overflow"?"Overflow":"Automatic"));
+    row.insertCell().append(m.jobs?fmt(m.jobs):el("small","Unused"));
+    row.insertCell().append(eventTime(m.inferred_at));
+    row.insertCell().append(eventTime(m.tested_at,m.test_passed?"Passed":"Failed"));
+    row.insertCell().append(eventTime(m.checked_at,labels[m.check_outcome]));
+  }
+  view.replaceChildren(grid);
+}
+
 function table() {
   if (!data) return;
   const rows=[], view=$("table");
   let headers;
   const summary=$("skill-summary");
   summary.hidden=active!=="skills";
+  $("catalog-controls").hidden=active!=="catalog";
+  if (active==="catalog") return catalog(view);
   if (active==="skills") {
     const {counts:c,groups}=data.skills;
     const cards=[
@@ -307,6 +379,10 @@ async function refresh() {
     $("view").hidden=false;
     $("updated").parentElement.classList.remove("offline");
     $("updated").textContent="Updated "+new Date(data.at*1000).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"});
+    const {configured,limit}=data.endpoints;
+    $("endpoint-meter").max=limit;
+    $("endpoint-meter").value=configured;
+    $("endpoint-count").textContent=fmt(configured)+" / "+fmt(limit)+" used · "+fmt(limit-configured)+" free";
     overview(data.total);
     draw();
     bars();
@@ -338,7 +414,15 @@ document.addEventListener("DOMContentLoaded", () => {
     tabs.forEach(t=>t.setAttribute("aria-pressed",String(t===tab)));
     table();
   });
-  document.querySelectorAll("select").forEach(s=>s.onchange=refresh);
+  $("open-catalog").onclick=()=>{
+    document.querySelector('[data-view="catalog"]').click();
+    $("catalog-search").focus();
+    $("catalog-controls").scrollIntoView({block:"center"});
+  };
+  $("catalog-search").oninput=$("unused").onchange=()=>{page=0; table();};
+  $("previous").onclick=()=>{page--; table();};
+  $("next").onclick=()=>{page++; table();};
+  document.querySelectorAll("select").forEach(s=>s.onchange=()=>{page=0;refresh();});
   $("refresh").onclick=refresh;
   window.addEventListener("resize",draw);
   document.addEventListener("visibilitychange",()=>{if (!document.hidden) refresh();});

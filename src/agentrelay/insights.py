@@ -305,3 +305,87 @@ def capacity(conn, settings, spaces, end):
                     )
                 )
     return result
+
+
+def model_inventory(conn, settings, spaces, models, start, end, workspace):
+    """Configured routes and independent work, test and catalog signals. No live probes."""
+    checks = {
+        endpoint: (at, "partial" if issue == "missing_models" else status)
+        for endpoint, at, status, issue in conn.execute(
+            """
+            SELECT target,occurred_at,outcome,issue FROM (
+                SELECT target,occurred_at,outcome,issue,
+                       ROW_NUMBER() OVER (PARTITION BY target ORDER BY occurred_at DESC,
+                                          id DESC) AS position
+                FROM remote_audit WHERE action='catalog_probe' AND client_id='relay'
+                  AND occurred_at BETWEEN ? AND ?
+            ) ranked WHERE position=1
+            """,
+            (start, end),
+        )
+    }
+    # Keep test jobs out of work timestamps, even when viewing all activity.
+    history = defaultdict(dict)
+    for w, endpoint, model, inferred, tested, passed in conn.execute(
+        """
+        WITH attempts AS (
+            SELECT workspace,endpoint,model,status,finished_at,
+                CASE WHEN json_extract(request, '$.evaluation') IS NOT NULL THEN 'test'
+                     ELSE json_extract(request, '$.purpose') END AS purpose,
+                CASE WHEN status='succeeded' OR json_array_length(checks)
+                          +json_array_length(protected_checks)>0
+                     OR CAST(json_extract(routing, '$.inference_completed') AS TEXT)
+                          IN ('1','true') THEN 1 ELSE 0 END AS completed
+            FROM jobs WHERE submitted_at BETWEEN ? AND ? AND (?='' OR workspace=?)
+                AND status IN ('succeeded','failed') AND mode<>'combine'
+                AND CAST(json_extract(usage, '$.requests') AS INTEGER)>0
+        )
+        SELECT workspace,endpoint,model,
+               MAX(CASE WHEN purpose='work' AND completed=1 THEN finished_at END),
+               MAX(CASE WHEN purpose='test' THEN finished_at END),
+               MAX(CASE WHEN purpose='test' AND status='succeeded' THEN finished_at END)
+        FROM attempts GROUP BY 1,2,3
+        """,
+        (start, end, workspace, workspace),
+    ):
+        if w not in spaces:
+            continue
+        item = history[endpoint, model]
+        if inferred is not None:
+            item["inferred_at"] = max(inferred, item.get("inferred_at", 0))
+        if tested is not None and tested > item.get("tested_at", 0):
+            item.update(tested_at=tested, test_passed=tested == passed)
+
+    catalog = []
+    for name, cfg in settings.endpoints.items():
+        granted = [w for w in spaces if name in settings.workspaces[w].endpoints]
+        overflow = [
+            w
+            for w in spaces
+            if (policy := settings.workspaces[w].overflow) and policy.endpoint == name
+        ]
+        checked, outcome = checks.get(name, (None, None))
+        for model in cfg.models:
+            scopes = granted + [
+                w for w in overflow if model in settings.workspaces[w].overflow.models
+            ]
+            if workspace and not scopes:
+                continue
+            catalog.append(
+                dict(
+                    endpoint=name,
+                    model=model,
+                    provider=cfg.provider or name,
+                    workspaces=sorted(scopes),
+                    public_only=cfg.public_only,
+                    local=cfg.local,
+                    billing=cfg.billing,
+                    selection=cfg.selection,
+                    require_model_pin=cfg.require_model_pin,
+                    jobs=models.get((name, model), {}).get("jobs", 0),
+                    checked_at=checked,
+                    check_outcome=outcome,
+                    **history.get((name, model), {}),
+                )
+            )
+    return catalog

@@ -116,7 +116,8 @@ def catalog_health(
     active = Counter(endpoint for endpoint, _ in store.running_load() if endpoint)
     admissions = {
         name: gpu_admission(settings.endpoints[name].gpu_admission)
-        for name in {row.endpoint for row in routes}
+        for name in {e for w in owners for e in settings.workspaces[w].endpoints}
+        | {row.endpoint for row in routes}
     }
     states = brokers.snapshot(settings, store.directory)
     unavailable = brokers.unavailable(states)
@@ -145,10 +146,14 @@ def catalog_health(
         health = route_health(
             store, name, owner, workspace.provider_backoff, text_only=workspace.text_only
         )
+        # A primary outside this page still affects recommendations for its fallback.
         avoiding = any(
-            r.selection == "auto"
-            and (r.gpu_admission == "busy" or (r.endpoint, r.model) in health.paused)
-            for r in visible
+            settings.endpoints[e].selection == "auto"
+            and (
+                admissions[e] == "busy"
+                or any((e, model) in health.paused for model in settings.endpoints[e].models)
+            )
+            for e in workspace.endpoints
         )
         for row in visible:
             key = row.endpoint, row.model

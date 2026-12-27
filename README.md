@@ -117,7 +117,9 @@ Select **Work only** to exclude tests. The [stage metrics](docs/operators.md#suc
 | Inference | A job with a model request produced a complete response, even if a later check failed. |
 | Verified answers | All recorded checks passed. Unchecked answers stay out of the denominator. |
 
-Open **Capacity** to see individual broker states. Use **MCP health** to distinguish empty results from timeouts and permission failures.
+Use **Browse models** to search the [provider catalog](docs/operators.md#model-catalog-and-endpoint-slots), including unused routes. The slot meter counts configured endpoints. One endpoint supports up to 100 compatible models. The default limit is 128 endpoints, configurable up to 512.
+
+Open **Model activity** for assigned jobs and **Capacity** for individual broker states. Use **MCP health** to distinguish empty results from timeouts and permission failures.
 
 Open **Skips** for a breakdown by reason and orchestrator. In this synthetic example, nine of 16 skipped assignments required a model outside the available catalog. None of the 16 reached inference.
 

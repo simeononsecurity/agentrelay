@@ -21,7 +21,7 @@ Filter job history by workspace, rolling window and job purpose. Capacity shows 
 | Panel | Interpretation |
 | --- | --- |
 | Job activity | Submissions grouped in rolling 1-hour or 24-hour intervals ending at refresh time. Success rate divides successful jobs by successful plus failed jobs. |
-| Model usage | Five busiest assigned endpoint/model pairs by job count. See Models for every route. |
+| Model usage | Five busiest assigned endpoint/model pairs by job count. See Model activity for assigned routes and Model catalog for configured routes. |
 | Workspaces and live queue | Jobs, running and queued counts, average runtime and reported tokens. Pending jobs have no selected model. |
 | Errors and MCP health | Job failure categories and aggregate tool call outcomes. Tool events use call time. No raw errors, job IDs, prompts, responses or patches. |
 | Skips | [Reported reasons](service-operations.md#delegation-reports) by orchestrator, with row totals and share of skips. Work and All jobs include skips. Tests and Unclassified exclude them. |
@@ -31,6 +31,46 @@ Filter job history by workspace, rolling window and job purpose. Capacity shows 
 The Skips table uses the reporting workspace and the first report time. A client might report a missing checkout in a separate text workspace. Orchestrator labels are self-reported. Older clients appear under Unclassified. A reported skip signals a client decision before dispatch. Job errors appear under Errors.
 
 Job metrics cover submissions to currently configured workspaces. They exclude unscoped jobs and combined patch checks. Missing prices and insufficient samples appear as N/A. A successful job alone does not establish correctness.
+
+### Model catalog and endpoint slots
+
+Select **Browse models** or **Model catalog**. Search by model ID, endpoint, provider, badge, workspace or selection mode. Each page shows up to 50 matching routes. **Unused only** finds routes with zero assigned jobs for the current filters. Switching to **Work only** reveals models used exclusively in tests. Historical jobs keep their original endpoint names in **Model activity**.
+
+| Signal | Evidence |
+| --- | --- |
+| Last work inference | Finish time of the latest work job with a completed response. Later verification failure still counts as a response. |
+| Last test | Finish time and outcome of the latest test or evaluation with a model request. |
+| Catalog check | Latest completed `check_inference_endpoint` or CLI `check` for the whole endpoint. Partial means at least one configured ID was missing. A reachable catalog provides no proof of inference. |
+
+Times follow the selected workspace and time range across job purposes. Catalog checks apply across workspaces. The relay records check outcomes from this upgrade forward. Older authorization events, direct provider calls and requests outside AgentRelay supply no check results. The dashboard never sends probes or paid requests.
+
+The slot meter reports configured endpoints across the server, including endpoints without grants. One top-level `endpoint_limit` sets the server and workspace ceiling. The default is 128 and the allowed range is 1 through 512. Each endpoint allows 100 models. A server supports 128 pools. Slot limits leave job concurrency, token limits and spending policies unchanged.
+
+Group compatible models under one endpoint to save slots. Use the same API root, credentials, protocol, capacity, timeout, selection rules, badges and workspace permissions. Each model retains separate context, pricing and capability settings. Keep distinct endpoints for different access rules and dedicated embedding models. The provider label groups rows visually. Sharing an endpoint reduces slot usage.
+
+```toml
+endpoint_limit = 128
+
+[endpoints.review]
+provider = "Example Cloud"
+base_url = "https://api.example.invalid/v1"
+key_env = "REVIEW_API_KEY"
+selection = "explicit"
+require_model_pin = true
+public_only = true
+billing = "metered"
+capacity = 1
+
+[endpoints.review.models."vendor/fast"]
+context_tokens = 32768
+
+[endpoints.review.models."vendor/large"]
+context_tokens = 131072
+```
+
+With `require_model_pin = true`, pass both `endpoint="review"` and the exact model ID. This setting requires explicit selection and rejects automatic selection or an endpoint alone. When consolidating existing routes, update workspace grants, worker allowlists, skill and tool policies, evaluations and client pins before restarting idle services. Missing or retired pins fail closed.
+
+Use a safe display name for `provider`. Set `local = true` for local inference and `billing = "subscription"` for subscription access. Badges come from operator declarations. A public-only label directs callers to supply public material. AgentRelay does not classify input content. Restrict access through workspace grants, tool permissions and route selection. Billing labels do not set prices or authorize spend.
 
 ### Success by stage
 
