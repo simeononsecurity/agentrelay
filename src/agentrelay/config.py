@@ -344,6 +344,9 @@ class ProviderBackoff(StrictModel):
 
 
 class Workspace(StrictModel):
+    published_skills: dict[Name, Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]] = Field(
+        default_factory=dict, max_length=64
+    )
     skills: dict[Name, list[Name]] = Field(default_factory=dict, max_length=32)
     skill_endpoints: list[Name] | None = Field(default=None, min_length=1, max_length=32)
     retry_prepared_inputs: bool = False
@@ -549,6 +552,9 @@ class Settings(StrictModel):
         for name, workspace in self.workspaces.items():
             if set(workspace.profiles) - self.profiles.keys():
                 raise ValueError("unknown agent profile")
+            granted_names = {n for group in workspace.skills.values() for n in group}
+            if set(workspace.published_skills) - granted_names:
+                raise ValueError("published skills need a worker grant in the same workspace")
             if workspace.skill_endpoints and (
                 not workspace.skills or set(workspace.skill_endpoints) - set(workspace.endpoints)
             ):
@@ -689,6 +695,11 @@ class Settings(StrictModel):
             name: loaded[name] if name in managed else load_skill(name, root)
             for name in sorted(names)
         }
+        from .skill_extension import validate_publication
+
+        for ws in self.workspaces.values():
+            for name, digest in ws.published_skills.items():
+                validate_publication(self.skill(name), digest)
         return self
 
     def skill(self, name: str) -> Skill:
@@ -789,6 +800,7 @@ class Settings(StrictModel):
                     if model[field] is None:
                         del model[field]
         for workspace in policy["workspaces"].values():
+            workspace.pop("published_skills", None)
             if workspace["adaptive_min_samples"] == 5:
                 del workspace["adaptive_min_samples"]
             if not workspace["retry_prepared_inputs"]:

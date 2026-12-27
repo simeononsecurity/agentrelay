@@ -75,6 +75,8 @@ context_tokens = 32768
 # profiles = ["critic"]
 # skills.critic = ["opsec-review", "code-review", "research-verification"]
 # skill_endpoints = ["local"]
+# Optional full-text sharing. See docs/skills-over-mcp.md and pin an approved digest.
+# published_skills.code-review = "<reviewed SHA-256>"
 # session_turns = 4
 # endpoints = ["local"]
 # retention_days = 1

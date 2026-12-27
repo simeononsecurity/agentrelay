@@ -1,6 +1,7 @@
 """Opt-in smoke test for the authenticated service image and a separate worker."""
 
 import asyncio
+import hashlib
 import json
 import os
 import secrets
@@ -16,6 +17,7 @@ from test_integration import call, completion, run_git
 
 from agentrelay.config import load_settings
 from agentrelay.service import Relay
+from agentrelay.skill_files import load_skill
 from agentrelay.store import Store
 from agentrelay.worker import Worker
 
@@ -118,6 +120,7 @@ role = "architect"
 [workspaces.demo]
 profiles = ["checker"]
 skills.checker = ["code-review"]
+published_skills.code-review = "{load_skill("code-review", None).version}"
 path = {json.dumps(str(repo))}
 endpoints = ["test"]
 include = ["marker.txt"]
@@ -133,6 +136,7 @@ allowed_hosts = ["{AUTHORITY}"]
 token_env = "{TOKEN_ENV}"
 workspaces = ["demo"]
 can_submit = true
+can_read_skills = true
 """)
     token = secrets.token_urlsafe(32)
     monkeypatch.setenv(TOKEN_ENV, token)
@@ -171,6 +175,39 @@ can_submit = true
             wrong_host = await client.post(url, json={}, headers={**bearer, "Host": "invalid.test"})
             assert wrong_host.status_code == 421
             client.headers.update(bearer)
+
+            async def skill_rpc(method, **params):
+                version = "2026-07-28"
+                headers = {
+                    "MCP-Protocol-Version": version,
+                    "Mcp-Method": method,
+                    "Accept": "application/json, text/event-stream",
+                }
+                if method == "resources/read":
+                    headers["Mcp-Name"] = params["uri"]
+                params["_meta"] = {
+                    "io.modelcontextprotocol/protocolVersion": version,
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                }
+                response = await client.post(
+                    url + "/skills",
+                    headers=headers,
+                    json=dict(jsonrpc="2.0", method=method, params=params, id=method),
+                )
+                response.raise_for_status()
+                return response.json()["result"]
+
+            discover = await skill_rpc("server/discover")
+            assert "io.modelcontextprotocol/skills" in discover["capabilities"]["extensions"]
+            (entry,) = (await skill_rpc("skills/list"))["skills"]
+            uri = entry["uri"]
+            assert entry == (await skill_rpc("skills/get", uri=uri))["skill"]
+            (doc,) = (await skill_rpc("resources/read", uri=uri))["contents"]
+            raw = doc["text"].encode()
+            assert raw == relay.settings.skill("code-review").raw
+            assert entry["resources"] == [
+                dict(uri=uri, size=len(raw), digest="sha256:" + hashlib.sha256(raw).hexdigest())
+            ]
             async with streamable_http_client(url, http_client=client) as streams:
                 async with ClientSession(streams[0], streams[1]) as session:
                     await session.initialize()

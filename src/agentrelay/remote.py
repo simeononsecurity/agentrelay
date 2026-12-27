@@ -19,11 +19,13 @@ from pydantic import BaseModel
 from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from . import skill_extension
 from .domain import RelayError
 from .oidc import OIDCVerifier
 from .remote_config import RemoteConfig, canonical_authority, canonical_origin
 
 if TYPE_CHECKING:
+    from .config import Settings
     from .store import Store
 
 AUDIT_SCHEMA = (
@@ -162,9 +164,21 @@ def singleton(headers: list[tuple[bytes, bytes]], name: bytes) -> bytes | None:
 
 
 class RemoteTransport:
-    def __init__(self, app: ASGIApp, config: RemoteConfig, store: Store | None = None):
+    def __init__(
+        self,
+        app: ASGIApp,
+        config: RemoteConfig,
+        store: Store | None = None,
+        *,
+        settings: Settings | None = None,
+    ):
         self.app = app
         self.config = config
+        self.publications = {}
+        if settings and store and any(w.published_skills for w in settings.workspaces.values()):
+            for name, policy in config.clients.items():
+                if policy.can_read_skills:
+                    self.publications[name] = skill_extension.catalogue(settings, policy.workspaces)
         self.hosts = config.host_allowlist()
         self.origins = frozenset(map(canonical_origin, config.allowed_origins))
         self.clients = configured_clients(config)
@@ -248,13 +262,19 @@ class RemoteTransport:
         }:
             await self.resource_metadata(scope, receive, send)
             return
-        if scope["path"] != "/mcp":
+        skills_path = scope["path"] == "/mcp/skills" and bool(self.publications)
+        if scope["path"] != "/mcp" and not skills_path:
             await Response(status_code=404, headers={"Cache-Control": "no-store"})(
                 scope, receive, send
             )
             return
         try:
             principal = await self.verify(scope)
+            if skills_path and (
+                principal.owner is not None or principal.id not in self.publications
+            ):
+                audit(self.store, principal, "skills.access", outcome="denied")
+                raise RequestDenied(403, "skill access not granted")
             if scope["method"] != "POST":
                 raise RequestDenied(405, "this endpoint accepts POST requests")
             headers = scope.get("headers", [])
@@ -288,6 +308,25 @@ class RemoteTransport:
             )(scope, receive, send)
             return
         if first is not None and first["type"] == "http.disconnect":
+            return
+
+        if skills_path:
+            status, payload, label = skill_extension.dispatch(
+                first["body"], self.publications[principal.id], scope.get("headers", [])
+            )
+            audit(
+                self.store,
+                principal,
+                "skills." + label,
+                outcome="allowed" if status < 300 else "denied",
+            )
+            response = (
+                JSONResponse(payload, status_code=status)
+                if payload
+                else Response(status_code=status)
+            )
+            response.headers["Cache-Control"] = "private, no-store"
+            await response(scope, receive, send)
             return
 
         async def replay() -> Message:
@@ -374,7 +413,11 @@ class RemoteTransport:
 
 
 def create_remote_app(
-    server: FastMCP, config: RemoteConfig, store: Store | None = None
+    server: FastMCP,
+    config: RemoteConfig,
+    store: Store | None = None,
+    *,
+    settings: Settings | None = None,
 ) -> RemoteTransport:
     if store is not None:
         with store.connect() as conn:
@@ -388,12 +431,18 @@ def create_remote_app(
     server.settings.transport_security = TransportSecuritySettings(
         enable_dns_rebinding_protection=False
     )
-    return RemoteTransport(server.streamable_http_app(), config, store)
+    return RemoteTransport(server.streamable_http_app(), config, store, settings=settings)
 
 
-def run_remote(server: FastMCP, config: RemoteConfig, store: Store | None = None) -> None:
+def run_remote(
+    server: FastMCP,
+    config: RemoteConfig,
+    store: Store | None = None,
+    *,
+    settings: Settings | None = None,
+) -> None:
     uvicorn.run(
-        create_remote_app(server, config, store),
+        create_remote_app(server, config, store, settings=settings),
         host=config.host,
         port=config.port,
         ssl_certfile=config.tls_cert,

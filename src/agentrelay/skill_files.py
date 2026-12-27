@@ -4,7 +4,7 @@ import hashlib
 import os
 import re
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 BUILTINS = frozenset({"code-review", "opsec-review", "research-verification"})
@@ -19,6 +19,7 @@ class Skill:
     version: str
     full: str
     compact: str
+    raw: bytes = field(repr=False)
     license: str | None = None
     attribution: str | None = None
 
@@ -90,6 +91,7 @@ def parse_skill(name: str, raw: bytes) -> Skill:
             hashlib.sha256(raw).hexdigest(),
             full,
             compact,
+            raw,
             fields.get("license"),
             fields.get("attribution"),
         )

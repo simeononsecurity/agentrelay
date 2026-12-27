@@ -194,6 +194,8 @@ flowchart LR
 
 ## MCP tools
 
+[Skills over MCP](docs/skills-over-mcp.md) lets compatible hosts read explicitly published, version-pinned checklists through a separate read-only interface. Worker grants alone keep instruction text private.
+
 For a first text task, choose a text-only workspace with `list_allowed_workspaces`, check `recommend_delegation`, then call `submit_text_completion`. Pass the returned job ID to `get_job_status`.
 
 <details>

@@ -110,6 +110,10 @@ agentrelay --config agentrelay.toml check-skills
 
 Rollback verifies saved bytes and the configured names without consulting the source. Restore the corresponding Git pin before a future refresh. Keep backups of the private directory and config. Saved versions persist until the operator removes them. New skill versions invalidate prior pins. Refresh catalog entries before submitting more work.
 
+## Share a skill with a host
+
+Use [Skills over MCP](skills-over-mcp.md) to publish an exact reviewed version. Skip publication for worker-only instructions.
+
 ## Orchestrator workflow
 
 | Call | Inputs and behavior |

@@ -36,6 +36,7 @@ def parse_args() -> argparse.Namespace:
         listener.add_argument(
             "--canonical-only", action="store_true", help="omit compatibility tool aliases"
         )
+    commands.add_parser("mcp-skills", help="serve published skill resources over modern stdio")
     init = commands.add_parser("skill-init", help="create a private instruction-only skill")
     init.add_argument("name")
     init.add_argument("--directory", type=Path)
@@ -184,7 +185,7 @@ def dispatch(relay: Relay, args: argparse.Namespace) -> int:
             if relay.settings.remote is None:
                 raise RelayError("configure [remote] before starting Streamable HTTP")
             server = create_server(relay, remote=True, canonical_only=args.canonical_only)
-            run_remote(server, relay.settings.remote, relay.store)
+            run_remote(server, relay.settings.remote, relay.store, settings=relay.settings)
         case "worker":
             asyncio.run(run_worker(relay))
         case "check":
@@ -281,10 +282,22 @@ def main() -> None:
             )
             raise SystemExit(0)
         settings = load_settings(args.config)
+        if args.command == "mcp-skills":
+            from .skill_extension import serve_stdio
+
+            serve_stdio(settings, sys.stdin.buffer, sys.stdout.buffer)
+            raise SystemExit(0)
         if args.command == "check-skills":
             if not any(ws.skills for ws in settings.workspaces.values()):
                 print("No worker skills granted.")
             for name, ws in settings.workspaces.items():
+                for skill, digest in ws.published_skills.items():
+                    state = (
+                        "published"
+                        if digest == settings.skill(skill).version
+                        else "withheld (version changed)"
+                    )
+                    print(name, skill, state)
                 for profile, granted in ws.skills.items():
                     for skill in granted:
                         print(name, profile, skill, settings.skill(skill).version)

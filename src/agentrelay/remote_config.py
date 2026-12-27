@@ -49,6 +49,7 @@ class RemoteClientConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     token_env: EnvName
     workspaces: list[Alias] = Field(min_length=1, max_length=128)
+    can_read_skills: bool = False
     can_submit: bool = False
     can_cancel: bool = False
 
