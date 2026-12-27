@@ -442,7 +442,14 @@ class Pool(StrictModel):
     capacity: int = Field(ge=1, le=64)
 
 
+class SkillSource(StrictModel):
+    path: str = Field(min_length=1, max_length=1024)
+    names: list[Name] = Field(min_length=1, max_length=64)
+    revision: str | None = Field(default=None, pattern=r"^([0-9a-f]{40}|[0-9a-f]{64})$")
+
+
 class Settings(StrictModel):
+    skill_sources: dict[Name, SkillSource] = Field(default_factory=dict, max_length=32)
     skills_dir: str | None = Field(default=None, min_length=1, max_length=1024)
     _skills: dict[str, Skill] = PrivateAttr(default_factory=dict)
     mcp_servers: dict[Name, MCPServer] = Field(default_factory=dict, max_length=64)
@@ -669,7 +676,19 @@ class Settings(StrictModel):
                     checkout = (base / Path(ws.path).expanduser()).resolve()
                     if resolved.is_relative_to(checkout) or checkout.is_relative_to(resolved):
                         raise ValueError("keep skills outside repository workspaces")
-        self._skills = {name: load_skill(name, root) for name in sorted(names)}
+        from . import skill_sync
+
+        managed = skill_sync.validate_sources(root, self.skill_sources)
+        if (info.context or {}).get("inspect_sources"):
+            return self
+        loaded = {}
+        for source, entry in self.skill_sources.items():
+            if names.intersection(entry.names):
+                loaded.update(skill_sync.active(root, source, entry.names))
+        self._skills = {
+            name: loaded[name] if name in managed else load_skill(name, root)
+            for name in sorted(names)
+        }
         return self
 
     def skill(self, name: str) -> Skill:
@@ -708,6 +727,7 @@ class Settings(StrictModel):
         # Ignore mapping order but preserve the workspace overflow preference list.
         policy = self.model_dump(
             exclude={
+                "skill_sources",
                 "skills_dir",
                 "state_dir",
                 "remote",

@@ -1,5 +1,8 @@
 # For custom worker skills, use a private directory outside the checkout.
 # skills_dir = "../private-skills"
+# Optional operator import. Review docs/worker-skills.md before granting.
+# skill_sources.reviews.path = "examples/worker-skills"
+# skill_sources.reviews.names = ["verify-agent-work", "testing-patterns"]
 state_dir = ".agentrelay"
 max_active = 4
 max_queue = 100

@@ -16,6 +16,8 @@ from .store import Store
 class SkillInfo(BaseModel):
     name: Name
     description: str
+    license: str | None = None
+    attribution: str | None = None
     version: SkillDigest
     full_tokens_estimate: int
     compact_tokens_estimate: int
@@ -37,6 +39,8 @@ def catalog(settings: Settings, workspace: str, profile: str) -> list[SkillInfo]
         SkillInfo(
             name=name,
             description=item.description,
+            license=item.license,
+            attribution=item.attribution,
             version=item.version,
             full_tokens_estimate=reliability.estimate(render(item, "full")),
             compact_tokens_estimate=reliability.estimate(render(item, "compact")),
@@ -48,7 +52,7 @@ def catalog(settings: Settings, workspace: str, profile: str) -> list[SkillInfo]
     ]
 
 
-def recommend(items: list[SkillInfo], task: str) -> list[SkillInfo]:
+def relevance(item: SkillInfo, task: str) -> int:
     """Rank public metadata locally. No inference, logging, lookup or automatic selection."""
 
     def words(value):
@@ -64,12 +68,21 @@ def recommend(items: list[SkillInfo], task: str) -> list[SkillInfo]:
             "when",
             "are",
             "you",
+            "review",
+            "verify",
+            "check",
+            "task",
+            "work",
         }
 
     terms = words(task)
 
+    return 2 * len(terms & words(item.name)) + len(terms & words(item.description))
+
+
+def recommend(items: list[SkillInfo], task: str) -> list[SkillInfo]:
     def score(item):
-        return 2 * len(terms & words(item.name)) + len(terms & words(item.description))
+        return relevance(item, task)
 
     preset = [item for item in items if item.preset]
     return preset or sorted((i for i in items if score(i)), key=score, reverse=True)[:3]
@@ -82,7 +95,7 @@ class Selection:
     variant: SkillVariant | None
 
 
-def resolve(settings: Settings, request: JobRequest) -> Selection:
+def resolve(settings: Settings, request: JobRequest, *, compact: bool = False) -> Selection:
     a = request.assignment
     if not a:
         return Selection("", {}, None)
@@ -101,7 +114,7 @@ def resolve(settings: Settings, request: JobRequest) -> Selection:
     versions = {name: settings.skill(name).version for name in names}
     if a.skill_versions and a.skill_versions != versions:
         raise RelayError("skill versions changed or incomplete; refresh skill details")
-    variant = a.skill_variant or "full"
+    variant = a.skill_variant or ("compact" if compact else "full")
     prompt = "".join(render(settings.skill(name), variant) for name in names)
     return Selection(prompt, dict(sorted(versions.items())), variant if names else None)
 

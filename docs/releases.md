@@ -4,6 +4,7 @@
 
 | Version | Highlights | Upgrade guide |
 | --- | --- | --- |
+| [0.13.0](release-0.13.md) | Reviewed skill imports, compact routing, dashboard comparisons and private rollback | [Upgrade and import](release-0.13.md#upgrade) |
 | [0.12.0](release-0.12.md) | Optional worker skills, version pins and performance comparisons | [Enable skills](release-0.12.md#upgrade) |
 | [0.11.0](release-0.11.md) | Skip reporting by reason and orchestrator, resumed assignments and client examples | [Migrate to schema 7](release-0.11.md#upgrade) |
 | [0.10.0](release-0.10.md) | Task preferences, bounded continuation, broker health and stage metrics | [Upgrade and opt in](release-0.10.md#upgrade) |

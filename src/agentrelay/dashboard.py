@@ -13,7 +13,7 @@ from urllib.parse import parse_qs
 import uvicorn
 from starlette.responses import JSONResponse, Response
 
-from . import __version__, insights, tool_access
+from . import __version__, insights, skill_metrics, tool_access
 from .config import TokenRates
 from .delegation import skip_counts
 from .domain import FailureKind, RelayError, Status
@@ -161,6 +161,7 @@ def snapshot(settings, postgres, days=7, purpose="all", workspace="", *, now=Non
                 models.setdefault((endpoint, model), Counter()).update(counts)
         args = (start, step, start, end, purpose, purpose, workspace, workspace)
         diagnostics = insights.breakdown(conn, args, spaces, series, total)
+        diagnostics["skills"] = skill_metrics.summary(conn, args, spaces)
         diagnostics["capacity"] = insights.capacity(conn, settings, spaces, end)
         for name, counts in spaces.items():
             if purpose in ("all", "work"):

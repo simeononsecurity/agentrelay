@@ -235,17 +235,26 @@ class Worker:
                     measured = observations[cohort]
                 routes = self.relay.routes(request)
                 try:
-                    selection = skills.resolve(self.settings, request)
+                    variants = {
+                        key: skills.resolve(self.settings, request, compact=key)
+                        for key in (False, True)
+                    }
                 except RelayError as exc:
                     self.store.reject(job_id, str(exc))
                     continue
-                tokens, wire = reliability.size(request)
-                if selection.prompt:
-                    tokens += reliability.estimate(selection.prompt)
-                    wire += len(json.dumps(selection.prompt))
+                base_tokens, base_wire = reliability.size(request)
+
+                def size_for(candidate):
+                    prompt = variants[candidate.model_config.preferred_for == "simple"].prompt
+                    return (
+                        base_tokens + reliability.estimate(prompt),
+                        base_wire + (len(json.dumps(prompt)) if prompt else 0),
+                    )
+
+                tokens, wire = base_tokens, base_wire
                 if prior:
                     routes = [r for r in routes if reliability.local(request, r, workspace)]
-                fitting = [r for r in routes if reliability.fits(r, tokens, wire)]
+                fitting = [r for r in routes if reliability.fits(r, *size_for(r))]
                 reduced = len(fitting) != len(routes)
                 routes = fitting or [
                     r for r in routes if reliability.splittable(request, r, workspace)
@@ -370,6 +379,8 @@ class Worker:
                             job_id, "no healthy broker before dispatch deadline", kind="provider"
                         )
                     continue
+                selection = variants[route.model_config.preferred_for == "simple"]
+                tokens, wire = size_for(route)
                 decision.task_class = category
                 decision.estimated_input_tokens = tokens
                 decision.skill_versions = selection.versions
@@ -410,7 +421,7 @@ class Worker:
                         allowed = [
                             r
                             for r in self.relay.routes(auto)
-                            if reliability.fits(r, tokens, wire)
+                            if reliability.fits(r, *size_for(r))
                             and (
                                 self.settings.worker_endpoints is None
                                 or r.endpoint in self.settings.worker_endpoints
@@ -755,7 +766,9 @@ class Worker:
                 system, messages, suffix = await profiles.prepare(
                     self.store, self.settings, job_id, request, route.config.protocol
                 )
-            system += skills.resolve(self.settings, request).prompt
+            system += skills.resolve(
+                self.settings, request, compact=route.model_config.preferred_for == "simple"
+            ).prompt
             if request.assignment.mcp is not None:
                 delegated = tool_access.JobTools(self.settings, self.store, job_id, request)
                 system += (

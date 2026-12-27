@@ -156,3 +156,6 @@ summary {cursor:pointer;width:fit-content}
   .targets div {display:grid;grid-template-columns:1fr 1fr;gap:1px 5px}
   .targets div small:first-child {grid-column:span 2}
 }
+#skill-summary:not([hidden]) {display:grid;grid-template-columns:repeat(4,1fr);gap:18px;padding:20px 24px}
+#skill-summary strong {display:block;font-size:23px;margin:5px 0;font-variant-numeric:tabular-nums}
+@media(max-width:740px) {#skill-summary:not([hidden]) {grid-template-columns:repeat(2,1fr);padding:16px}}

@@ -40,6 +40,18 @@ def parse_args() -> argparse.Namespace:
     init.add_argument("name")
     init.add_argument("--directory", type=Path)
     commands.add_parser("check-skills", help="validate grants and show loaded skill versions")
+    for cmd in ("skill-import", "skill-sync", "skill-history", "skill-rollback"):
+        sub = commands.add_parser(cmd, help="manage a configured private instruction bundle")
+        sub.add_argument("source")
+        if cmd == "skill-rollback":
+            sub.add_argument("digest")
+        elif cmd != "skill-history":
+            sub.add_argument("--apply", metavar="REVIEWED_SHA256", help="omit to preview only")
+    grade = commands.add_parser("skill-score", help="record matched operator ratings for two tests")
+    grade.add_argument("baseline")
+    grade.add_argument("candidate")
+    grade.add_argument("--baseline-score", type=int, required=True)
+    grade.add_argument("--score", type=int, required=True)
     grant = commands.add_parser("grant-repository", help="replace a temporary inspection grant")
     grant.add_argument("workspace")
     grant.add_argument("root", type=Path)
@@ -154,6 +166,11 @@ def dispatch(relay: Relay, args: argparse.Namespace) -> int:
     if args.command not in {"expire-payloads", "mcp-http", "mcp", "worker"}:
         relay.sweep_retention()
     match args.command:
+        case "skill-score":
+            from .skill_metrics import score_pair
+
+            score_pair(relay.store, args.baseline, args.candidate, args.baseline_score, args.score)
+            print("Recorded matched skill scores.")
         case "grant-repository":
             grant = asyncio.run(grants.issue(relay, args.workspace, args.root, args.minutes))
             print(grant.model_dump_json(indent=2))
@@ -242,6 +259,16 @@ def main() -> None:
     logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
     store = None
     try:
+        if args.command in {"skill-import", "skill-sync", "skill-history", "skill-rollback"}:
+            from . import skill_sync
+
+            try:
+                skill_sync.run(args)
+            except (ValidationError, tomllib.TOMLDecodeError):
+                raise
+            except ValueError as exc:
+                raise RelayError(str(exc)) from None
+            raise SystemExit(0)
         if args.command == "skill-init":
             try:
                 path = skill_files.scaffold(

@@ -11,7 +11,7 @@ Use the configured AgentRelay MCP server for bounded, independent assignments. K
 
 ## Select a worker skill
 
-Check `list_agent_profiles` and `list_available_skills` for the chosen workspace and profile. Use `recommend_skills` for suggestions. Choose only relevant procedures. A preset profile already selects its named skill. For a reproducible review, use `get_skill_details` and pin all selected versions in `assignment.skill_versions`. Use `assignment.skills` with `submit_profile_job`, `submit_tool_enabled_job` or a permanent built-in repository job. Pass `assignment.skill_variant="compact"` for a short checklist. Confirm the returned routing versions. Skills grant no additional access. Supply evidence and required tool inputs separately.
+Check `list_agent_profiles` and `list_available_skills` for the chosen workspace and profile. When supported, include a short sanitized `task` with `recommend_delegation`. Exclude skill overhead from the input estimate. Check `suggested_skill` and the proposed profile against your requirements. Use `recommend_skills` if advice is absent. Choose only relevant procedures. A preset profile already selects its named skill. For a reproducible review, use `get_skill_details` and pin all selected versions in `assignment.skill_versions`. Use `assignment.skills` with `submit_profile_job`, `submit_tool_enabled_job` or a permanent built-in repository job. Simple routes default to compact instructions. Set `assignment.skill_variant` to override. Keep plain completions, embeddings, temporary grants and OpenCode runners skill-free. Confirm the returned routing versions. Skills grant no additional access. Supply evidence and required tool inputs separately.
 
 ## Submit and verify
 

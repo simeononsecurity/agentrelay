@@ -390,3 +390,9 @@ def test_postgres_skill_metrics(postgres, tmp_path):
         assert row.skill_versions == result.routing.skill_versions
 
     asyncio.run(verify())
+
+
+def test_postgres_matched_skill_scores(postgres, tmp_path):
+    from test_skill_bundles import check_scores
+
+    check_scores(tmp_path, postgres[0])

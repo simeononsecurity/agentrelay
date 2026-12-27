@@ -259,7 +259,14 @@ class Retry(BaseModel):
     latency_ms: int | None = None
 
 
+class SkillRating(StrictModel):
+    baseline: int = Field(ge=0, le=100)
+    candidate: int = Field(ge=0, le=100)
+
+
 class RouteDecision(BaseModel):
+    skill_rating: SkillRating | None = Field(default=None, exclude_if=lambda v: v is None)
+    skill_control: bool = Field(default=False, exclude_if=lambda v: not v)
     skill_versions: dict[Name, SkillDigest] = Field(
         default_factory=dict, exclude_if=lambda v: not v
     )

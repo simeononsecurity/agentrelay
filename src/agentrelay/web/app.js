@@ -163,6 +163,35 @@ function table() {
   if (!data) return;
   const rows=[], view=$("table");
   let headers;
+  const summary=$("skill-summary");
+  summary.hidden=active!=="skills";
+  if (active==="skills") {
+    const {counts:c,groups}=data.skills;
+    const cards=[
+      ["Skill adoption",pct(c.skilled||0,c.routed),fmt(c.skilled)+" of "+fmt(c.routed)+" routed"],
+      ["Skill success",pct(c.successful||0,c.skilled),fmt(c.successful)+" successful"],
+      ["Avg. added tokens",c.skilled?fmt(Math.round(c.tokens/c.skilled)):"N/A","Estimated per job"],
+      ["Quality comparisons",fmt(c.pairs),"Matched test pairs"]
+    ];
+    summary.replaceChildren(...cards.map(([label,value,note])=>{
+      const card=el("div");
+      card.append(el("small",label),el("strong",value),el("small",note));
+      return card;
+    }));
+    headers=["Skill and version","Workspace","Model","Jobs","Success","Added tokens","Pairs","Quality / 100"];
+    for(const g of groups) {
+      const label=el("span",Object.keys(g.versions).join(" + "));
+      label.append(el("small",g.variant+" · "+Object.values(g.versions).map(s=>s.slice(0,8)).join(" + ")));
+      const scope=el("span",g.workspace+" / "+g.profile);
+      scope.append(el("small",g.purpose+" · "+g.mode));
+      const model=el("span",g.model);
+      model.append(el("small",g.endpoint));
+      const quality=el("span",g.pairs?g.baseline_score+" → "+g.skill_score:"Unrated");
+      if(g.pairs) quality.append(el("small","Baseline → skilled"));
+      rows.push([label,scope,model,fmt(g.jobs),el("span",pct(g.succeeded,g.jobs),
+        "rate"+(g.succeeded<g.jobs?" low":"")),fmt(g.average_tokens),fmt(g.pairs),quality]);
+    }
+  }
   if (active==="workspaces" || active==="models") {
     const models=active==="models";
     headers=[models?"Model":"Workspace","Jobs","Successful","Failed","Success rate","Running","Queued","Avg. run","Tokens"];
@@ -254,6 +283,7 @@ function table() {
     for (const item of items) row.insertCell().append(item);
   }
   const empty={
+    skills:"No completed skill jobs in this view. Try Tests only for comparisons.",
     workspaces:"No configured workspaces.", models:"No assigned models.",
     errors:"No failed jobs in this view.", tools:"No delegated tools configured.",
     queue:"No active jobs."

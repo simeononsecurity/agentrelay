@@ -275,21 +275,36 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         input_tokens: Annotated[int, Field(ge=0, le=10_000_000)] | None = None,
         output_tokens: Annotated[int, Field(ge=0, le=10_000_000)] | None = None,
         complexity: Complexity | None = None,
+        task: Task | None = None,
     ) -> list[Recommendation]:
         """Suggest approved automatic routes. No inference. Supply both token counts for USD
         microdollar estimates. Null means unknown. Verify project identity before submission.
         For tools, pass category=tools and an alias. For reviewer, document or analyst,
         pass category=reasoning and the explicit profile. Supply complexity for simple
-        extraction or complex reasoning. Recommendations reserve no capacity.
+        extraction or complex reasoning. Pass a sanitized task for a local suggested_skill.
+        Exclude skill tokens from input_tokens. Advice never attaches skills or reserves capacity.
         """
         client = authorize(
             "recommend_delegation", workspace=workspace, scoped=workspace is not None
         )
         names = client.workspaces if client else relay.settings.workspaces.keys()
         owners = {w: owner_for(client, w) for w in names if not workspace or workspace == w}
-        return recommend(
-            relay, owners, category, profile, tool, input_tokens, output_tokens, complexity
+        can_suggest = not client or client.can_submit
+        choices = recommend(
+            relay,
+            owners,
+            category,
+            profile,
+            tool,
+            input_tokens,
+            output_tokens,
+            complexity,
+            task if can_suggest else None,
         )
+        if not can_suggest:
+            for choice in choices:
+                choice.suggested_skill = None
+        return choices
 
     @register("get_mcp_health", READ_LOCAL)
     def get_mcp_health(workspace: Name, days: ReportDays = 1) -> list[tool_access.ToolHealth]:

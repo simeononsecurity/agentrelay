@@ -5,9 +5,17 @@ from dataclasses import dataclass
 
 from pydantic import BaseModel
 
-from . import brokers, embeddings, profiles
+from . import brokers, embeddings, profiles, skills
 from .admission import gpu_admission
-from .domain import Assignment, EvidenceSample, JobRequest, TaskClass, ToolRequest
+from .domain import (
+    Assignment,
+    EvidenceSample,
+    JobRequest,
+    SkillDigest,
+    SkillVariant,
+    TaskClass,
+    ToolRequest,
+)
 from .routing import route_health, select_route
 from .service import Relay
 from .tool_access import pause_until
@@ -101,7 +109,30 @@ def performance(store, workspace, owner, category):
     }
 
 
+class SkillAdvice(BaseModel):
+    name: str
+    version: SkillDigest
+    variant: SkillVariant
+    estimated_input_tokens: int
+
+
+def suggestion(settings, workspace, options, task, profile):
+    # Never select a preset implicitly. A named preset must be priced even without a task.
+    best, selected, match = 0, None, None
+    for option in options:
+        if not option.skills or (option.preset_skill and not profile):
+            continue
+        for item in skills.catalog(settings, workspace, option.name):
+            if option.preset_skill and not item.preset:
+                continue
+            weight = skills.relevance(item, task or "")
+            if item.preset or (weight >= 2 and weight > best):
+                best, selected, match = weight, option.name, item
+    return selected, match
+
+
 class Recommendation(BaseModel):
+    suggested_skill: SkillAdvice | None = None
     complexity: str | None = None
     workspace: str
     profile: str | None
@@ -118,7 +149,15 @@ class Recommendation(BaseModel):
 
 
 def recommend(
-    relay: Relay, owners, category: TaskClass, profile, tool, inputs, outputs, complexity=None
+    relay: Relay,
+    owners,
+    category: TaskClass,
+    profile,
+    tool,
+    inputs,
+    outputs,
+    complexity=None,
+    task=None,
 ):
     settings = relay.settings
     unavailable = brokers.unavailable(brokers.snapshot(settings, relay.store.directory))
@@ -146,6 +185,7 @@ def recommend(
             p
             for p in options
             if (not profile or p.name == profile)
+            and (profile or not p.preset_skill)
             and (
                 any(
                     (not tool or t.name == tool)
@@ -156,20 +196,45 @@ def recommend(
                 else p.role in roles.get(category, ()) and (category != "research" or p.sources)
             )
         ]
-        selected = eligible[0].name if eligible else None
+        candidates = (
+            [p for p in options if p.role in {"architect", "reasoner"}]
+            if category == "coding"
+            else eligible
+        )
+        selected, match = suggestion(
+            settings,
+            name,
+            [p for p in candidates if not profile or p.name == profile],
+            task,
+            profile,
+        )
+        if not selected:
+            selected = eligible[0].name if eligible else None
         if not selected and (profile or category not in ("reasoning", "coding")):
             continue
         req = JobRequest(
             workspace=name,
             mode="complete" if ws.text_only else "inspect",
-            task="estimate",
+            task=task or "estimate",
             complexity=complexity,
             assignment=Assignment(
-                profile=selected, mcp=ToolRequest() if category == "tools" else None
+                profile=selected,
+                skills=[match.name] if match else [],
+                mcp=ToolRequest() if category == "tools" else None,
             )
             if selected
             else None,
         )
+
+        def overhead(route):
+            if not match:
+                return 0
+            return (
+                match.compact_tokens_estimate
+                if route.model_config.preferred_for == "simple"
+                else match.full_tokens_estimate
+            )
+
         routes = [
             r
             for r in relay.routes(req)
@@ -177,6 +242,7 @@ def recommend(
             and (
                 not r.model_config.context_tokens
                 or (inputs or 0)
+                + overhead(r)
                 + (0 if r.model_config.embedding_dimensions else r.config.max_output_tokens)
                 <= r.model_config.context_tokens
             )
@@ -239,9 +305,21 @@ def recommend(
             )
             wait = round(max(metric.queue, run * (ahead // slots + int(bool(blocked)))), 2)
         pricing = r.model_config.pricing()
+        adjusted = inputs + overhead(r) if inputs is not None else None
+        advice = (
+            SkillAdvice(
+                name=match.name,
+                version=match.version,
+                variant="compact" if r.model_config.preferred_for == "simple" else "full",
+                estimated_input_tokens=overhead(r),
+            )
+            if match
+            else None
+        )
         choices.append(
             Recommendation(
                 workspace=name,
+                suggested_skill=advice,
                 profile=selected,
                 endpoint=r.endpoint,
                 model=r.model,
@@ -252,8 +330,8 @@ def recommend(
                 success_rate=metric.evidence.pass_rate if proven else None,
                 estimated_wait_s=wait,
                 estimated_completion_s=round(wait + run, 2) if wait is not None else None,
-                estimated_cost_micros=pricing.estimate(inputs, outputs),
-                reference_cost_micros=pricing.reference.estimate(inputs, outputs)
+                estimated_cost_micros=pricing.estimate(adjusted, outputs),
+                reference_cost_micros=pricing.reference.estimate(adjusted, outputs)
                 if pricing.reference
                 else None,
             )

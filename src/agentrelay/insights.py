@@ -11,7 +11,8 @@ from .domain import FailureKind, Orchestrator, RouteReason, TaskClass
 
 SCOPE = """
 WITH facts AS (
-    SELECT workspace,endpoint,model,status,routing,
+    SELECT workspace,endpoint,model,status,routing,mode,
+        json_extract(request, '$.assignment.profile') AS profile,
         CAST(json_extract(usage, '$.requests') AS INTEGER) AS requests,
         CASE WHEN json_array_length(checks)+json_array_length(protected_checks)>0
              THEN 1 ELSE 0 END AS checked,

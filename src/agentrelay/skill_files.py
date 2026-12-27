@@ -19,6 +19,8 @@ class Skill:
     version: str
     full: str
     compact: str
+    license: str | None = None
+    attribution: str | None = None
 
 
 def read_file(root: Path, name: str) -> bytes:
@@ -48,7 +50,13 @@ def load_skill(name: str, root: Path | None) -> Skill:
     if root is None or not re.fullmatch(r"[a-z][a-z0-9_-]{0,62}", name):
         raise ValueError("invalid skill name or missing skills_dir")
     try:
-        raw = read_file(root, name)
+        return parse_skill(name, read_file(root, name))
+    except (OSError, ValueError):
+        raise ValueError(f"unreadable or invalid SKILL.md for {name}") from None
+
+
+def parse_skill(name: str, raw: bytes) -> Skill:
+    try:
         text = raw.decode("utf-8").replace("\r\n", "\n")
         if len(raw) > MAX_BYTES or any(ord(c) < 32 and c not in "\t\n" for c in text):
             raise ValueError
@@ -60,9 +68,15 @@ def load_skill(name: str, root: Path | None) -> Skill:
         fields = {}
         for line in front.splitlines():
             key, sep, value = line.partition(":")
-            if key not in {"name", "description"} or key in fields or not sep:
+            if (
+                key not in {"name", "description", "license", "attribution"}
+                or key in fields
+                or not sep
+            ):
                 raise ValueError
             fields[key] = value.strip().strip("\"'")
+        if any(not value or len(value) > 240 for value in fields.values()):
+            raise ValueError
         description = fields.get("description", "")
         if fields.get("name") != name or not 1 <= len(description) <= 240:
             raise ValueError
@@ -70,7 +84,15 @@ def load_skill(name: str, root: Path | None) -> Skill:
         full = body.replace(MARKER, "").strip()
         if not compact or len(full) > 4096:
             raise ValueError
-        return Skill(name, description, hashlib.sha256(raw).hexdigest(), full, compact)
+        return Skill(
+            name,
+            description,
+            hashlib.sha256(raw).hexdigest(),
+            full,
+            compact,
+            fields.get("license"),
+            fields.get("attribution"),
+        )
     except (OSError, ValueError):
         raise ValueError(f"unreadable or invalid SKILL.md for {name}") from None
 

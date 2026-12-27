@@ -2,7 +2,7 @@
 
 Delegate code reviews, research and other tasks to multiple model endpoints through one MCP server. Each workspace sets which files, models and tools an agent has permission to use.
 
-[Quick start](#quick-start) · [Agent instructions and skills](#agent-instructions-and-skills) · [Upgrade to 0.12.0](#upgrade-to-0120) · [Dashboard](#dashboard) · [Demos](#demos) · [MCP tools](#mcp-tools) · [Docker](docs/mcp-container.md) · [Release notes](docs/releases.md) · [Latest release](https://github.com/simeononsecurity/agentrelay/releases/latest)
+[Quick start](#quick-start) · [Agent instructions and skills](#agent-instructions-and-skills) · [Upgrade to 0.13.0](#upgrade-to-0130) · [Dashboard](#dashboard) · [Demos](#demos) · [MCP tools](#mcp-tools) · [Docker](docs/mcp-container.md) · [Release notes](docs/releases.md) · [Latest release](https://github.com/simeononsecurity/agentrelay/releases/latest)
 
 [![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/simeononsecurity/agentrelay)
 
@@ -84,19 +84,18 @@ Merge [the example AGENTS.md](examples/AGENTS.md) into your project instructions
 | [Research with required evidence](examples/skills/agentrelay-research/SKILL.md) | Check a procedure against the approved [manuals connector](docs/delegated-tools.md#configure-one-lookup). |
 | [Delegation audit](examples/skills/agentrelay-audit/SKILL.md) | Compare three days of work, tests and skipped assignments. |
 
-## Upgrade to 0.12.0
+## Upgrade to 0.13.0
 
-[Worker skills](docs/worker-skills.md) add a reusable checklist to a delegated assignment. Start with `opsec-review`, `code-review` or `research-verification`. Grant each skill to a workspace and profile, then select by name. Existing profiles keep their current behavior.
+| Goal | Start here |
+| --- | --- |
+| Add a procedure | Choose a [bundled skill](docs/worker-skills.md#try-a-bundled-skill), [write one](docs/worker-skills.md#add-a-private-skill) or [import a reviewed bundle](docs/worker-skills.md#import-a-reviewed-bundle). |
+| Pick a skill | Pass a sanitized task to `recommend_delegation`. Check the suggested profile, version and token estimate. Simple routes default to compact instructions. |
+| Measure results | Open **Skills** in the dashboard. Compare adoption, success, added tokens and [paired quality scores](docs/worker-skills.md#compare-two-answers). |
+| Update privately | Preview changes with `skill-sync`, apply a reviewed digest and [roll back](docs/worker-skills.md#update-or-roll-back) independently of a release. |
 
-```sh
-agentrelay skill-init check-units --directory ../private-skills
-# Edit SKILL.md and add the workspace grant before validating.
-agentrelay check-skills
-```
+Schema 7 stays unchanged. Upgrade the worker, listener and dashboard together. Refresh MCP discovery.
 
-Schema 7 stays unchanged from 0.11.0. Upgrade the worker, listener and dashboard together. Refresh MCP discovery.
-
-[Upgrade guide](docs/release-0.12.md#upgrade) · [Create a skill](docs/worker-skills.md#add-a-private-skill) · [Example settings](agentrelay.example.toml)
+[Upgrade guide](docs/release-0.13.md#upgrade) · [Ten sample skills](examples/worker-skills/README.md) · [Example settings](agentrelay.example.toml)
 
 ## Dashboard
 
