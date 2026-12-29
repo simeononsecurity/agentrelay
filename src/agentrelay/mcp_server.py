@@ -201,7 +201,8 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         workspace: Name | None = None,
     ) -> list[RouteInfo]:
         """Check workspace_health, broker_health and gpu_admission before routing.
-        Prefer matching preferred_for on healthy models. Broker checks require one ready alias.
+        Match preferred_profiles before preferred_for on healthy models.
+        Broker checks require one ready alias.
 
         Prefer proven alternatives or leave both pins unset. Unknown is not ready evidence.
         Recent samples measure provider availability, not answer quality. Pins override advice.
@@ -279,6 +280,8 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         For tools, pass category=tools and an alias. For reviewer, document or analyst,
         pass category=reasoning and the explicit profile. Supply complexity for simple
         extraction or complex reasoning. Pass a sanitized task for a local suggested_skill.
+        Samples measure first attempts. A null sample_profile means category history.
+        estimated_timeout_s covers a reasoning request before attachment or queue adjustments.
         Exclude skill tokens from input_tokens. Advice never attaches skills or reserves capacity.
         """
         client = authorize(
@@ -306,7 +309,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
     @register("get_mcp_health", READ_LOCAL)
     def get_mcp_health(workspace: Name, days: ReportDays = 1) -> list[tool_access.ToolHealth]:
         """Read lookup outcomes and latency. Zero calls means unknown.
-        empty_pause_until is a UTC Unix timestamp for a temporary empty-result pause.
+        empty_pause_until and circuit_open_until are UTC Unix expiries for this caller.
         """
         client = authorize("get_mcp_health", workspace=workspace, scoped=True)
         ws = relay.settings.workspaces.get(workspace)
@@ -320,7 +323,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
             )
         results = tool_access.summarize_health(aliases, rows)
         for item in results:
-            item.empty_pause_until = tool_access.pause_until(
+            item.empty_pause_until, item.circuit_open_until = tool_access.pause_status(
                 relay.store, relay.settings, workspace, item.tool, owner_for(client, workspace)
             )
         return results

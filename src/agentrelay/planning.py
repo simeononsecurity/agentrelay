@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 from pydantic import BaseModel
 
-from . import brokers, embeddings, profiles, skills
+from . import brokers, embeddings, profiles, reliability, skills
 from .admission import gpu_admission
 from .domain import (
     Assignment,
@@ -41,9 +41,10 @@ class Performance:
     runtime: float | None
     queue: float
     throughput: float | None = None
+    profile: str | None = None
 
 
-def performance(store, workspace, owner, category):
+def performance(store, workspace, owner, category, profile=None, *, first_only=False):
     # Only route decisions with a recorded category are comparable, even after expiry.
     with store.connect() as conn:
         now = store.database_now(conn)
@@ -57,6 +58,8 @@ def performance(store, workspace, owner, category):
                   AND json_extract(request, '$.purpose')='work'
                   AND json_extract(request, '$.evaluation') IS NULL
                   AND json_extract(routing, '$.task_class')=?
+                  AND (?='' OR json_extract(request, '$.assignment.profile')=?)
+                  AND (NOT ? OR CAST(json_extract(usage, '$.requests') AS INTEGER)>0)
                   AND status IN ('succeeded','failed')
                   AND endpoint IS NOT NULL AND model IS NOT NULL
             ), attempts AS (
@@ -65,7 +68,7 @@ def performance(store, workspace, owner, category):
                                 started_at) AS started_at,
                        finished_at,submitted_at,usage
                 FROM scoped s WHERE (json_extract(routing, '$.retry.endpoint') IS NULL
-                    OR json_extract(routing, '$.retry_started_at') IS NOT NULL)
+                    OR (NOT ? AND json_extract(routing, '$.retry_started_at') IS NOT NULL))
                     AND (status='succeeded' OR (status='failed' AND
                     failure_kind IN ('verification','provider','timeout','model')))
                     AND NOT (json_extract(s.routing, '$.task_class')='tools'
@@ -96,7 +99,18 @@ def performance(store, workspace, owner, category):
             FROM attempts j
             GROUP BY endpoint,model
         """,
-            (workspace, owner, now - 30 * 86400, now, category, category),
+            (
+                workspace,
+                owner,
+                now - 30 * 86400,
+                now,
+                category,
+                profile or "",
+                profile or "",
+                first_only,
+                first_only,
+                category,
+            ),
         ).fetchall()
     return {
         (e, m): Performance(
@@ -104,9 +118,43 @@ def performance(store, workspace, owner, category):
             round(max(0, float(run)), 2) if run is not None else None,
             round(max(0, float(wait)), 2),
             float(speed) if speed else None,
+            profile,
         )
         for e, m, n, p, run, wait, speed in rows
     }
+
+
+def routing_history(store, workspace, owner, category, profile, minimum):
+    """Use first attempts. Thin profile cohorts retain category-level estimates."""
+    stats = performance(store, workspace, owner, category, first_only=True)
+    if profile:
+        specific = performance(store, workspace, owner, category, profile, first_only=True)
+        stats.update(
+            {key: value for key, value in specific.items() if value.evidence.samples >= minimum}
+        )
+    return stats
+
+
+def predict_timeout(route, tokens, history, request, workspace, category, *, retry=False):
+    minimum = workspace.adaptive_min_samples if workspace else 5
+    if history and history.evidence.samples < minimum:
+        history = None
+    return reliability.duration(
+        route,
+        tokens,
+        history.runtime if history else None,
+        history.throughput if history else None,
+        profile_ready=bool(
+            history
+            and history.profile
+            and history.evidence.passed >= minimum
+            and history.evidence.pass_rate >= 0.9
+            and not retry
+            and category == "reasoning"
+            and reliability.local(request, route, workspace)
+        ),
+        image_chars=len(request.assignment.image_base64 or "") if request.assignment else 0,
+    )
 
 
 class SkillAdvice(BaseModel):
@@ -141,8 +189,10 @@ class Recommendation(BaseModel):
     reason: str
     availability: str
     samples: int
+    sample_profile: str | None = None
     success_rate: float | None
     estimated_wait_s: float | None
+    estimated_timeout_s: float | None = None
     estimated_completion_s: float | None
     estimated_cost_micros: int | None
     reference_cost_micros: int | None
@@ -253,8 +303,8 @@ def recommend(
         health.busy.update(
             e for e in ws.endpoints if gpu_admission(settings.endpoints[e].gpu_admission) == "busy"
         )
-        stats = performance(relay.store, name, owner, category)
         minimum = ws.adaptive_min_samples or 5
+        stats = routing_history(relay.store, name, owner, category, selected, minimum)
 
         def plan(counts, shared):
             return select_route(
@@ -327,8 +377,14 @@ def recommend(
                 reason=choice.decision.reason,
                 availability=availability,
                 samples=samples,
+                sample_profile=metric.profile if metric else None,
                 success_rate=metric.evidence.pass_rate if proven else None,
                 estimated_wait_s=wait,
+                estimated_timeout_s=min(
+                    settings.max_runtime_s, predict_timeout(r, adjusted, metric, req, ws, category)
+                )
+                if adjusted is not None and category == "reasoning"
+                else None,
                 estimated_completion_s=round(wait + run, 2) if wait is not None else None,
                 estimated_cost_micros=pricing.estimate(adjusted, outputs),
                 reference_cost_micros=pricing.reference.estimate(adjusted, outputs)

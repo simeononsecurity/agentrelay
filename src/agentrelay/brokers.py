@@ -52,7 +52,7 @@ async def probe(client, url):
             if fields.get("request_busy", False) is not False:
                 return "busy"
             if response.status_code == 200 and (
-                fields.get("status") in ("ok", "healthy", "ready")
+                fields.get("status") in ("ok", "healthy", "ready", "idle-ready")
                 or ("status" not in fields and fields.get("upstream_healthy") is True)
             ):
                 return "ready"

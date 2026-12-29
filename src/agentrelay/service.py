@@ -231,9 +231,7 @@ class Relay:
                     if tool_access.pause_until(
                         self.store, self.settings, request.workspace, alias, owner
                     ):
-                        raise RelayError(
-                            "required lookup paused after empty results. Check get_mcp_health"
-                        )
+                        raise RelayError("required lookup paused. Check get_mcp_health")
         if request.grant_id:
             commit = grants.read(self, request.workspace, request.grant_id).commit
         elif request.workspace and request.mode != "complete":

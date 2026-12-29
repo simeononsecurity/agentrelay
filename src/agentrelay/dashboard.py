@@ -16,7 +16,7 @@ from starlette.responses import JSONResponse, Response
 from . import __version__, insights, skill_metrics, tool_access
 from .config import TokenRates
 from .delegation import skip_counts
-from .domain import FailureKind, RelayError, Status
+from .domain import RelayError, Status
 from .postgres import Postgres
 from .store import SCHEMA_VERSION
 
@@ -66,7 +66,7 @@ def reader(settings, postgres):
 # Only bounded dimensions and sums cross the database boundary. Never return job rows.
 METRICS = """
 WITH facts AS (
-    SELECT workspace, endpoint, model, status, failure_kind,
+    SELECT workspace, endpoint, model, status,
         CAST(FLOOR((submitted_at-?)/?) AS INTEGER) AS bucket,
         CASE WHEN json_extract(request, '$.evaluation') IS NOT NULL
               OR json_extract(request, '$.purpose')='test' THEN 'test'
@@ -81,11 +81,11 @@ WITH facts AS (
         finished_at-started_at AS runtime
     FROM jobs WHERE submitted_at BETWEEN ? AND ? AND mode<>'combine'
 )
-SELECT workspace,endpoint,model,status,failure_kind,bucket,purpose,
+SELECT workspace,endpoint,model,status,bucket,purpose,
        price_in,price_out,ref_in,ref_out,
        COUNT(*),SUM(incoming),SUM(outgoing),COUNT(incoming+outgoing),SUM(runtime),COUNT(runtime)
 FROM facts WHERE (?='all' OR purpose=?) AND (?='' OR workspace=?)
-GROUP BY 1,2,3,4,5,6,7,8,9,10,11,(incoming IS NULL OR outgoing IS NULL)
+GROUP BY 1,2,3,4,5,6,7,8,9,10,(incoming IS NULL OR outgoing IS NULL)
 """
 
 
@@ -118,7 +118,6 @@ def snapshot(settings, postgres, days=7, purpose="all", workspace="", *, now=Non
                 endpoint,
                 model,
                 status,
-                kind,
                 index,
                 group,
                 pi,
@@ -134,8 +133,6 @@ def snapshot(settings, postgres, days=7, purpose="all", workspace="", *, now=Non
             ) = row
             if name not in spaces or status not in get_args(Status):
                 continue
-            if status == "failed":
-                errors[kind if kind in get_args(FailureKind) else "unknown"] += n
             if status in ("queued", "running"):
                 live[name, endpoint, model, status] += n
             counts = Counter(
@@ -161,6 +158,8 @@ def snapshot(settings, postgres, days=7, purpose="all", workspace="", *, now=Non
                 models.setdefault((endpoint, model), Counter()).update(counts)
         args = (start, step, start, end, purpose, purpose, workspace, workspace)
         diagnostics = insights.breakdown(conn, args, spaces, series, total)
+        for failure in diagnostics["failures"]:
+            errors[failure["cause"]] += failure["count"]
         diagnostics["skills"] = skill_metrics.summary(conn, args, spaces)
         diagnostics["catalog"] = insights.model_inventory(
             conn, settings, spaces, models, start, end, workspace
@@ -186,10 +185,11 @@ def snapshot(settings, postgres, days=7, purpose="all", workspace="", *, now=Non
                     for target in (total, counts):
                         target["retrievals"] += row[3]
                         target["retrieved"] += row[3] if row[1] == "succeeded" else 0
-                tools.extend(
-                    dict(workspace=name, **t.model_dump())
-                    for t in tool_access.summarize_health(aliases, rows)
-                )
+                for t in tool_access.summarize_health(aliases, rows):
+                    t.empty_pause_until, t.circuit_open_until = tool_access.pauses(
+                        conn, settings.mcp_tools[t.tool], name, t.tool, end, operator=True
+                    )
+                    tools.append(dict(workspace=name, **t.model_dump()))
     return dict(
         **diagnostics,
         version=__version__,

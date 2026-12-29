@@ -27,7 +27,7 @@ from .domain import (
     Usage,
 )
 from .evidence import case_key, samples
-from .planning import performance, task_class
+from .planning import predict_timeout, routing_history, task_class
 from .providers import OutputLimit, Provider, ProviderError, ToolCall, endpoint_client
 from .routing import route_health, select_route
 from .sandbox import SandboxError, run_opencode
@@ -298,9 +298,15 @@ class Worker:
                 )
                 stats = None
                 if adaptive:
-                    key = (request.workspace, row["owner"], category)
+                    key = (
+                        request.workspace,
+                        row["owner"],
+                        category,
+                        request.assignment.profile if request.assignment else None,
+                        workspace.adaptive_min_samples,
+                    )
                     if key not in task_stats:
-                        task_stats[key] = performance(self.store, *key)
+                        task_stats[key] = routing_history(self.store, *key)
                     stats = task_stats[key]
                 if (
                     adaptive
@@ -387,18 +393,12 @@ class Worker:
                 decision.skill_variant = selection.variant
                 decision.skill_input_tokens_estimate = reliability.estimate(selection.prompt)
                 history = stats.get((route.endpoint, route.model)) if stats else None
-                if history and history.evidence.samples < workspace.adaptive_min_samples:
-                    history = None
+                if history and history.profile:
+                    decision.profile_samples = history.evidence.samples
                 decision.timeout_s = min(
                     self.settings.max_runtime_s - elapsed,
-                    reliability.duration(
-                        route,
-                        tokens,
-                        history.runtime if history else None,
-                        history.throughput if history else None,
-                        image_chars=len(request.assignment.image_base64 or "")
-                        if request.assignment
-                        else 0,
+                    predict_timeout(
+                        route, tokens, history, request, workspace, category, retry=bool(prior)
                     ),
                 )
                 decision.required_count = (

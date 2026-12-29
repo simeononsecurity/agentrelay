@@ -17,16 +17,97 @@ from .domain import ProbeInfo, RelayError
 MAX_RESPONSE_BYTES = 1_000_000
 
 
+async def failure_signal(response: httpx.Response) -> str | None:
+    """Map a bounded error prefix to fixed labels. Never retain provider text."""
+    if response.status_code not in (500, 502, 503, 504) or (
+        response.headers.get("content-encoding", "identity").lower() != "identity"
+    ):
+        return None
+    data = bytearray()
+    try:
+        async with asyncio.timeout(0.5):
+            if response.is_stream_consumed:
+                data.extend(response.content[:4096])
+            else:
+                async for chunk in response.aiter_raw():
+                    data.extend(chunk[: 4096 - len(data)])
+                    if len(data) >= 4096:
+                        break
+    except (TimeoutError, httpx.HTTPError):
+        return None
+    text = data.decode("utf-8", "ignore").lower()
+    if any(term in text for term in ("invalid api key", "unauthorized", "authentication failed")):
+        return "authentication"
+    if any(
+        term in text
+        for term in (
+            "context length",
+            "context_length_exceeded",
+            "content_filter",
+            "invalid_request",
+            "invalid request",
+            "content filter",
+            "permission denied",
+            "quota",
+            "rate limit",
+        )
+    ):
+        return None
+    if any(
+        term in text
+        for term in (
+            "admission deadline",
+            "admission timeout",
+            "no available slots",
+            "admission rejected",
+        )
+    ):
+        return "admission"
+    if any(
+        term in text
+        for term in (
+            "connection refused",
+            "connection reset",
+            "connecterror",
+            "apiconnectionerror",
+            "connection error",
+            "failed to connect",
+            "all connection attempts failed",
+            "upstream connect error",
+        )
+    ):
+        return "connectivity"
+    if any(
+        term in text
+        for term in (
+            "temporarily unavailable",
+            "service unavailable",
+            "upstream timeout",
+            "backend overloaded",
+        )
+    ):
+        return "transient"
+    return None
+
+
 class ProviderError(RelayError):
-    def __init__(self, message: str, *, cooldown: bool = False, status: int | None = None):
+    def __init__(
+        self,
+        message: str,
+        *,
+        cooldown: bool = False,
+        status: int | None = None,
+        signal: str | None = None,
+    ):
         super().__init__(message)
         self.cooldown = cooldown
         self.status = status
+        self.signal = signal
 
 
 class OutputLimit(ProviderError):
     def __init__(self, partial, counts):
-        super().__init__("endpoint stopped before completion; check output limits or policy")
+        super().__init__("endpoint stopped at output limit")
         self.partial = partial
         self.counts = counts
 
@@ -257,8 +338,11 @@ class Provider:
             ):
                 if not response.is_success:
                     code = response.status_code
+                    signal = await failure_signal(response)
+                    detail = signal or "check configuration or provider logs"
                     raise ProviderError(
-                        f"endpoint returned HTTP {code}; check configuration or provider logs",
+                        f"endpoint returned HTTP {code}; {detail}",
+                        signal=signal,
                         status=code,
                         cooldown=code in {408, 429} or code >= 500,
                     )
@@ -492,6 +576,8 @@ class Provider:
     def _anthropic_turn(result: dict[str, Any]) -> Turn:
         if result["stop_reason"] == "refusal":
             raise ProviderError("endpoint blocked generation by policy")
+        if result["stop_reason"] == "max_tokens":
+            raise ProviderError("endpoint stopped at output limit")
         if result["stop_reason"] not in {"end_turn", "tool_use", "stop_sequence"}:
             raise ProviderError("endpoint stopped before completion; check output limits or policy")
         blocks = result["content"]

@@ -53,7 +53,7 @@ async def exercise_recovery(relay, code=503, pin=None, repeat=False, observer=No
         if len(hits) == 1 or repeat:
             if code == "timeout":
                 raise httpx.ReadTimeout("PRIVATE_TIMEOUT")
-            return httpx.Response(code, text="PRIVATE_PAYLOAD")
+            return httpx.Response(code, text="temporarily unavailable PRIVATE_PAYLOAD")
         return completion("recovered")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
@@ -87,6 +87,22 @@ async def exercise_recovery(relay, code=503, pin=None, repeat=False, observer=No
             assert stats["beta", "fixture"].evidence.passed == int(not repeat)
         report = dashboard.snapshot(relay.settings, relay.store.postgres)
         assert "PRIVATE_" not in json.dumps(report) and key not in json.dumps(report)
+        assert report["first_attempts"] == [
+            dict(
+                workspace="general",
+                endpoint="alpha",
+                model="fixture",
+                profile=None,
+                jobs=1,
+                first=0,
+                recovered=int(not repeat),
+                succeeded=int(not repeat),
+            )
+        ]
+        first = performance(relay.store, "general", "PRIVATE_OWNER", "reasoning", first_only=True)
+        assert list(first) == [("alpha", "fixture")]
+        assert first["alpha", "fixture"].evidence.samples == 1
+        assert first["alpha", "fixture"].evidence.passed == 0
         assert report["total"]["first"] == 0
         assert report["total"]["recovered"] == int(not repeat)
         assert report["total"]["timeouts"] == int(code == "timeout")
@@ -98,7 +114,14 @@ async def exercise_recovery(relay, code=503, pin=None, repeat=False, observer=No
 
 
 @pytest.mark.parametrize(
-    "code,pin,repeat", [(503, None, False), (502, "alpha", True), ("timeout", None, False)]
+    "code,pin,repeat",
+    [
+        (503, None, False),
+        (502, "alpha", True),
+        ("timeout", None, False),
+        (500, None, False),
+        (500, "alpha", True),
+    ],
 )
 def test_retry_is_bounded_and_attributed(tmp_path, code, pin, repeat):
     asyncio.run(exercise_recovery(setup(tmp_path), code, pin, repeat))

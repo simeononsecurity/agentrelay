@@ -223,6 +223,8 @@ def test_streamable_downstream(tmp_path):
 
     @downstream.tool(annotations=ToolAnnotations(readOnlyHint=True))
     def lookup(queryText: str, numResults: int) -> str:
+        if queryText == "bad":
+            raise ValueError("Invalid API key: PRIVATE")
         seen.append((queryText, numResults))
         return "Public record\n" + "X" * 5000
 
@@ -271,6 +273,9 @@ def test_streamable_downstream(tmp_path):
                     len(await tool_access.remote_call(config, grant, {"topic": "public"}, 256))
                     == 256
                 )
+                with pytest.raises(Exception) as exc:
+                    await tool_access.remote_call(config, grant, {"topic": "bad"}, 256)
+                assert tool_access.issue_for(exc.value) == "authentication"
                 grant.counts_only = True
                 with pytest.raises((RelayError, ExceptionGroup)):
                     await tool_access.remote_call(config, grant, {"topic": "public"}, 256)

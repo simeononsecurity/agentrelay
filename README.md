@@ -212,7 +212,8 @@ For a first text task, choose a text-only workspace with `list_allowed_workspace
 | [Select and measure worker skills](docs/worker-skills.md) | `list_available_skills`, `get_skill_details`, `recommend_skills`, `get_skill_performance` |
 | Choose a role and delegate | `list_agent_profiles`, `submit_profile_job` |
 | [Preview and use profile tools](docs/delegated-tools.md) | `list_available_tools`, `get_tool_permissions`, `request_tool_access`, `submit_tool_enabled_job` |
-| Check delegated calls | Inspect `empty_pause_until` in `get_mcp_health`. Verify required lookups with `get_job_tool_history` and review totals with `get_tool_usage_report`. |
+| Tune profile routing | [Set profile preferences, timeout floors and bounded recovery](docs/operators.md#adaptive-output-and-recovery). Check First attempts for success by original model and profile. |
+| Check delegated calls | Inspect `circuit_open_until` and `empty_pause_until` in `get_mcp_health`. Verify required lookups with `get_job_tool_history` and review totals with `get_tool_usage_report`. |
 | Embed text or rank matches | `create_embeddings`, `semantic_search`, `find_similar_jobs` |
 | Inspect a temporary repository | `get_repository_grant`, then `submit_workspace_job` with `grant_id` |
 | Delegate a coding job | `submit_workspace_job`, `wait_for_job`, `get_job_patch` |

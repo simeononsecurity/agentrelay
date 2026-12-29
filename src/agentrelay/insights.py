@@ -9,6 +9,18 @@ from . import brokers
 from .admission import gpu_admission
 from .domain import FailureKind, Orchestrator, RouteReason, TaskClass
 
+PROVIDER_CAUSES = (
+    "provider",
+    "model",
+    "timeout",
+    "http_500",
+    "http_502",
+    "http_503",
+    "authentication",
+    "admission",
+    "connectivity",
+    "output_limit",
+)
 SCOPE = """
 WITH facts AS (
     SELECT workspace,endpoint,model,status,routing,mode,
@@ -23,8 +35,33 @@ WITH facts AS (
              ELSE 'unknown' END AS purpose,
         json_extract(request, '$.orchestrator') AS caller,
         CASE WHEN status <> 'failed' THEN NULL
+             WHEN error='endpoint stopped at output limit' THEN 'output_limit'
+             WHEN error='endpoint stopped before completion; check output limits or policy'
+               AND CAST(json_extract(usage, '$.requests') AS INTEGER)=1
+               AND CAST(json_extract(usage, '$.output_tokens') AS BIGINT)>0
+               THEN 'output_limit'
+             WHEN substr(error,1,26) IN ('endpoint returned HTTP 401','endpoint returned HTTP 403')
+               OR error LIKE 'endpoint returned HTTP 5__; authentication'
+               OR error='no eligible route has a worker credential; check config'
+               THEN 'authentication'
+             WHEN error LIKE 'endpoint returned HTTP 5__; admission'
+               THEN 'admission'
+             WHEN error LIKE 'endpoint returned HTTP 5__; connectivity'
+               OR error IN ('endpoint transport failed','broker unavailable for recovery',
+                            'no healthy broker before dispatch deadline') THEN 'connectivity'
+             WHEN failure_kind='tool' THEN COALESCE((
+                SELECT CASE WHEN a.issue IN ('authentication','quota','rate_limit','timeout',
+                    'connectivity','circuit_open') THEN a.issue
+                    WHEN a.issue='unavailable' THEN 'connectivity'
+                    WHEN a.issue IN ('empty','empty_pause') THEN 'empty_evidence'
+                    ELSE 'tool' END
+                FROM remote_audit a WHERE a.target=j.id AND a.client_id='worker'
+                    AND a.outcome IN ('failed','blocked') AND substr(a.action,1,4)='mcp.'
+                ORDER BY a.occurred_at DESC,a.id DESC LIMIT 1
+             ),'tool')
              WHEN error IN ('endpoint request timed out','endpoint request failed or timed out')
                OR failure_kind='timeout' THEN 'timeout'
+             WHEN substr(error,1,26)='endpoint returned HTTP 500' THEN 'http_500'
              WHEN substr(error,1,26)='endpoint returned HTTP 502' THEN 'http_502'
              WHEN substr(error,1,26)='endpoint returned HTTP 503' THEN 'http_503'
              WHEN substr(error,1,16)='endpoint stopped' THEN 'model'
@@ -62,6 +99,22 @@ FROM selected
 GROUP BY 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17
 """
 )
+
+FIRST_ATTEMPTS = (
+    SCOPE
+    + """
+SELECT workspace, COALESCE(json_extract(routing, '$.retry.endpoint'),endpoint),
+       COALESCE(json_extract(routing, '$.retry.model'),model),profile,
+       COUNT(*),
+       SUM(CASE WHEN status='succeeded' AND json_extract(routing, '$.retry.endpoint') IS NULL
+           THEN 1 ELSE 0 END),
+       SUM(CASE WHEN status='succeeded' THEN 1 ELSE 0 END)
+FROM selected WHERE purpose='work' AND status IN ('failed','succeeded') AND requests>0
+    AND (endpoint IS NOT NULL OR json_extract(routing, '$.retry.endpoint') IS NOT NULL)
+GROUP BY 1,2,3,4
+"""
+)
+
 
 LATENCY = (
     SCOPE
@@ -126,7 +179,13 @@ def breakdown(conn, args, spaces, series, total):
             continue
         task = task if task in get_args(TaskClass) else "unknown"
         reason = reason if reason in get_args(RouteReason) else "unknown"
-        if cause and cause not in (*get_args(FailureKind), "http_502", "http_503"):
+        if cause and cause not in (
+            *get_args(FailureKind),
+            *PROVIDER_CAUSES,
+            "quota",
+            "rate_limit",
+            "circuit_open",
+        ):
             cause = "unknown"
         ok = status == "succeeded"
         summary = Counter(
@@ -157,12 +216,8 @@ def breakdown(conn, args, spaces, series, total):
             if retry_started:
                 retries[source, model, retry, e, m].update(summary)
             reliability[source, model]["failed"] += n
-        if (
-            e
-            and (not retry or retry_started)
-            and (ok or cause in ("provider", "model", "timeout", "http_502", "http_503"))
-        ):
-            reliability[e, m][status] += n
+        if e and (not retry or retry_started) and (ok or (attempted and cause in PROVIDER_CAUSES)):
+            reliability[e, m][status] += n if ok else attempted
         callers[caller if caller in get_args(Orchestrator) else "unclassified"].update(summary)
         tasks[task].update(summary)
         routes[reason].update(summary)
@@ -175,6 +230,20 @@ def breakdown(conn, args, spaces, series, total):
         if w in spaces:
             latency[e, m][ms] += n
     return dict(
+        first_attempts=[
+            dict(
+                workspace=w,
+                endpoint=e,
+                model=m,
+                profile=p,
+                jobs=n,
+                first=first,
+                succeeded=passed,
+                recovered=passed - first,
+            )
+            for w, e, m, p, n, first, passed in conn.execute(FIRST_ATTEMPTS, args)
+            if w in spaces
+        ],
         failures=[
             dict(
                 cause=c,

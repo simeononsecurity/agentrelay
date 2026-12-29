@@ -105,7 +105,7 @@ def sample(
     relay.store.finish(
         key,
         "succeeded" if succeeded else "failed",
-        Usage(input_tokens=10, output_tokens=4),
+        Usage(requests=1, input_tokens=10, output_tokens=4),
         result="PRIVATE_RESULT",
         error=None if succeeded else "PRIVATE_ERROR",
         failure_kind=None if succeeded else "provider",

@@ -396,3 +396,32 @@ def test_postgres_matched_skill_scores(postgres, tmp_path):
     from test_skill_bundles import check_scores
 
     check_scores(tmp_path, postgres[0])
+
+
+def test_postgres_dependency_pause_across_workers(postgres, tmp_path):
+    from test_tool_access import settings
+
+    from agentrelay import dashboard, tool_access
+
+    cfg = settings(tmp_path)
+    cfg["mcp_tools"]["read_docs"]["circuit_pause_s"] = 120
+    policy = Settings.model_validate(cfg)
+    first, second = postgres
+    req = JobRequest(
+        mode="complete",
+        workspace="general",
+        task="work",
+        assignment={
+            "profile": "reasoner",
+            "mcp": {"tools": ["read_docs"], "inputs": {"topic": "example"}},
+        },
+    )
+    key = first.submit(req, "fixture", None, 10, owner="one")
+    tool_access.JobTools(policy, first, key, req).event(
+        "read_docs", "failed", issue="authentication"
+    )
+    assert tool_access.pause_until(second, policy, "general", "read_docs", "one")
+    assert not tool_access.pause_until(second, policy, "general", "read_docs", "two")
+    assert any(
+        r["circuit_open_until"] for r in dashboard.snapshot(policy, second.postgres)["tools"]
+    )

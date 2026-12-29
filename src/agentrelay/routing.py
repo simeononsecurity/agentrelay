@@ -156,6 +156,11 @@ def catalog_health(
             for e in workspace.endpoints
         )
         for row in visible:
+            policy = settings.endpoints[row.endpoint].models[row.model]
+            row.preferred_profiles = sorted(
+                set(row.preferred_profiles)
+                | (set(policy.preferred_profiles) & set(workspace.profiles))
+            )
             key = row.endpoint, row.model
             metrics = health.stats.get(key, ModelHealth())
             if row.selection == "explicit":
@@ -353,11 +358,10 @@ def select_route(
         and evidence is None
         and not adaptive_reason
     ):
-        preferred = [
+        eligible = [
             (r, c)
             for r, c in available
-            if r.model_config.preferred_for == level
-            and r.config.selection == "auto"
+            if r.config.selection == "auto"
             and not (
                 r.model_config.input_micros_per_million or r.model_config.output_micros_per_million
             )
@@ -365,10 +369,19 @@ def select_route(
                 health and (r.endpoint in health.busy or (r.endpoint, r.model) in health.paused)
             )
         ]
+        matched = [
+            (r, c)
+            for r, c in eligible
+            if request.assignment
+            and request.assignment.profile in r.model_config.preferred_profiles
+        ]
+        preferred = matched or [
+            (r, c) for r, c in eligible if r.model_config.preferred_for == level
+        ]
         if preferred:
             available = preferred
             chosen, first = preferred[0]
-            adaptive_reason = "task_complexity"
+            adaptive_reason = "profile_preference" if matched else "task_complexity"
     compared: list[EvidenceSample] = []
     top = [pair for pair in available if pair[1].priority == first.priority]
     if evidence is not None and len(top) > 1:

@@ -44,6 +44,7 @@ RouteState = Literal[
     "broker_unavailable",
 ]
 RouteReason = Literal[
+    "profile_preference",
     "task_complexity",
     "endpoint_pinned",
     "only_available",
@@ -256,7 +257,7 @@ class Retry(BaseModel):
     endpoint: Name
     model: ModelId
     reason: RouteReason
-    cause: Literal["http_502", "http_503", "timeout"]
+    cause: Literal["http_500", "http_502", "http_503", "timeout"]
     failed_at: float
     latency_ms: int | None = None
 
@@ -281,6 +282,7 @@ class RouteDecision(BaseModel):
     retry: Retry | None = None
     retry_started_at: float | None = None
     estimated_input_tokens: int | None = None
+    profile_samples: int = 0
     timeout_s: float | None = None
     latency_ms: list[int] = Field(default_factory=list)
     segments: int = 0
@@ -405,6 +407,7 @@ class RouteInfo(BaseModel):
     public_only: bool = False
     billing: Billing | None = None
     require_model_pin: bool = False
+    preferred_profiles: list[Name] = Field(default_factory=list)
     preferred_for: Complexity | None = None
     broker_health: dict[Name, Literal["ready", "busy", "down", "unknown"]] = Field(
         default_factory=dict

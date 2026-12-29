@@ -251,6 +251,8 @@ def test_broker_gates_advice_claim_and_pin(tmp_path):
         return recommend(relay, {"general": None}, "reasoning", None, None, 100, 100)[0].endpoint
 
     assert plan() == "beta"
+    update(200, {"status": "idle-ready", "model_loaded": False})
+    assert not brokers.unavailable(brokers.snapshot(relay.settings, relay.store.directory))
     update(200, {"upstream_healthy": True, "maintenance": True})
     assert plan() == "beta"
     result = asyncio.run(once(relay, request(), lambda _: completion("done")))

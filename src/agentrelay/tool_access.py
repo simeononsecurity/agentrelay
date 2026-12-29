@@ -43,6 +43,7 @@ class ToolUsage(BaseModel):
 
 
 class ToolHealth(BaseModel):
+    circuit_open_until: float | None = None
     empty_pause_until: float | None = None
     tool: str
     calls: int
@@ -53,32 +54,62 @@ class ToolHealth(BaseModel):
     issues: dict[str, int]
 
 
-def pause_until(store, settings, workspace, alias, owner):
-    pause = settings.mcp_tools[alias].empty_pause_s
-    if not pause:
-        return None
-    with store.connect() as conn:
-        now = store.database_now(conn)
-        rows = conn.execute(
-            """
-            SELECT a.occurred_at,a.issue FROM remote_audit a JOIN jobs j ON a.target=j.id
-            WHERE j.workspace=? AND j.owner IS NOT DISTINCT FROM ?
-            AND a.client_id='worker' AND a.action=? AND a.outcome IN ('failed','succeeded')
+def pauses(conn, tool, workspace, alias, now, owner=None, *, operator=False):
+    """Return active empty and dependency pauses without disclosing owner IDs."""
+    empty, circuit = tool.empty_pause_s or 0, tool.circuit_pause_s or 0
+    if not (empty or circuit):
+        return None, None
+    scope = "" if operator else " AND j.owner IS NOT DISTINCT FROM ?"
+    rows = conn.execute(
+        """
+        WITH recent AS (
+            SELECT a.occurred_at,a.issue,j.owner,
+                ROW_NUMBER() OVER (PARTITION BY j.owner ORDER BY a.occurred_at DESC,a.id DESC) AS n
+            FROM remote_audit a JOIN jobs j ON a.target=j.id
+            WHERE j.workspace=? AND a.client_id='worker' AND a.action=?
+            AND a.outcome IN ('failed','succeeded')
             AND json_extract(j.request, '$.purpose')='work'
             AND json_extract(j.request, '$.evaluation') IS NULL
             AND a.occurred_at BETWEEN ? AND ?
-            ORDER BY a.occurred_at DESC,a.id DESC LIMIT 3
+        """
+        + scope
+        + """
+        ) SELECT occurred_at,issue,n FROM recent WHERE n<=3 ORDER BY owner,n
         """,
-            (workspace, owner, "mcp." + alias, now - pause - 600, now),
-        ).fetchall()
-    if (
-        len(rows) == 3
-        and all(r[1] == "empty" for r in rows)
-        and rows[0][0] - rows[-1][0] <= 600
-        and rows[0][0] + pause > now
-    ):
-        return rows[0][0] + pause
-    return None
+        (
+            workspace,
+            "mcp." + alias,
+            now - max(empty, circuit) - 600,
+            now,
+            *(() if operator else (owner,)),
+        ),
+    )
+    empty_end = circuit_end = 0
+    for at, issue, n in rows:
+        if n == 1:
+            latest, issues = at, set()
+            if issue in {"authentication", "quota", "rate_limit"}:
+                circuit_end = max(circuit_end, latest + circuit)
+        issues.add(issue)
+        if n == 3 and latest - at <= 600:
+            if issues == {"empty"}:
+                empty_end = max(empty_end, latest + empty)
+            elif issues <= {"timeout", "unavailable", "upstream", "connectivity"}:
+                circuit_end = max(circuit_end, latest + circuit)
+    return (empty_end if empty_end > now else None, circuit_end if circuit_end > now else None)
+
+
+def pause_status(store, settings, workspace, alias, owner):
+    tool = settings.mcp_tools[alias]
+    if not (tool.empty_pause_s or tool.circuit_pause_s):
+        return None, None
+    with store.connect() as conn:
+        return pauses(conn, tool, workspace, alias, store.database_now(conn), owner)
+
+
+def pause_until(store, settings, workspace, alias, owner):
+    empty, circuit = pause_status(store, settings, workspace, alias, owner)
+    return empty or circuit
 
 
 def health_rows(conn, workspace, start, end, owner=None, *, operator=False, purpose="all"):
@@ -267,6 +298,8 @@ def issue_for(error: BaseException) -> str:
         return str(error)
     if isinstance(error, (TimeoutError, httpx.TimeoutException)):
         return "timeout"
+    if isinstance(error, httpx.NetworkError):
+        return "connectivity"
     if isinstance(error, httpx.HTTPStatusError):
         return {401: "authentication", 403: "authentication", 402: "quota", 429: "rate_limit"}.get(
             error.response.status_code, "unavailable"
@@ -300,7 +333,7 @@ async def remote_call(server: MCPServer, tool: MCPTool, inputs: dict[str, str], 
     if server.token_env:
         secret = os.environ.get(server.token_env)
         if not secret:
-            raise RelayError("MCP credential missing")
+            raise LookupFailure("authentication")
         headers["Authorization"] = "Bearer " + secret
     async with (
         httpx.AsyncClient(
@@ -348,7 +381,17 @@ async def remote_call(server: MCPServer, tool: MCPTool, inputs: dict[str, str], 
                 raise LookupFailure("quota")
             if "rate limit" in message:
                 raise LookupFailure("rate_limit")
-            if "unauthorized" in message or "unauthenticated" in message:
+            if any(
+                marker in message
+                for marker in (
+                    "unauthorized",
+                    "unauthenticated",
+                    "invalid api key",
+                    "invalid api_key",
+                    "authentication failed",
+                    "invalid bearer token",
+                )
+            ):
                 raise LookupFailure("authentication")
             raise LookupFailure("upstream")
         text = "\n".join(b.text for b in result.content if b.type == "text").strip()
@@ -472,12 +515,17 @@ class JobTools:
         self.available.pop(name)
         self.remaining -= 1
         tool = self.settings.mcp_tools[name]
-        if self.work and tool.empty_pause_s:
+        if self.work and (tool.empty_pause_s or tool.circuit_pause_s):
             with self.store.connect() as conn:
                 owner = conn.execute(
                     "SELECT owner FROM jobs WHERE id=?", (self.job_id,)
                 ).fetchone()[0]
-            if pause_until(self.store, self.settings, self.workspace, name, owner):
+            empty, circuit = pause_status(self.store, self.settings, self.workspace, name, owner)
+            if circuit:
+                self.event(name, "blocked", issue="circuit_open")
+                self.last_issue = "circuit_open"
+                return "Dependency paused. Report missing evidence.", True
+            if empty:
                 self.event(name, "blocked", issue="empty_pause")
                 self.last_issue = "empty"
                 return "Lookup paused after repeated empty results. Report missing evidence.", True

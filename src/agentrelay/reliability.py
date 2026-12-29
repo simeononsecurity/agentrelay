@@ -129,7 +129,7 @@ def prepared_retry(request, route, workspace):
     )
 
 
-def duration(route, tokens, expected, throughput=None, *, image_chars=0):
+def duration(route, tokens, expected, throughput=None, *, image_chars=0, profile_ready=False):
     config = route.config
     if not config.adaptive_timeout_s:
         return config.timeout_s
@@ -146,11 +146,24 @@ def duration(route, tokens, expected, throughput=None, *, image_chars=0):
         delay += 10 + min(60, math.ceil(image_chars * 3 / 4 / 32768))
     # History measures a whole successful job. Use a generous floor for prompt processing.
     generation = min(1024, config.max_output_tokens) / throughput if throughput else 0
-    predicted = max(config.timeout_s, (expected or 0) * 1.5, generation)
+    floor = config.timeout_s
+    if (
+        profile_ready
+        and expected is not None
+        and config.profile_timeout_floor_s
+        and not image_chars
+    ):
+        # Keep headroom for variance. Cold starts and large prompts add time below.
+        floor = max(config.profile_timeout_floor_s, expected * 2)
+    predicted = max(floor, (expected or 0) * 1.5, generation)
     return min(config.adaptive_timeout_s, math.ceil(predicted + tokens / 128 + delay))
 
 
 def retry_cause(error):
+    if error.signal == "authentication":
+        return None
+    if error.status == 500 and error.signal in ("connectivity", "admission", "transient"):
+        return "http_500"
     if error.status in (502, 503):
         return f"http_{error.status}"
     if str(error) == "endpoint request timed out":

@@ -286,11 +286,13 @@ function table() {
         pct(m.count,data.total.failed),spark(m.trend)]);
     }
   } else if (active==="tools") {
-    headers=["Tool","Workspace","Calls","Nonempty","Empty","Success","Avg. latency","Latest result","Issues"];
+    headers=["Tool","Workspace","Calls","Nonempty","Empty","Success","Avg. latency","Latest result","Work pause","Issues"];
     for (const m of data.tools) {
       rows.push([m.tool,m.workspace,fmt(m.calls),fmt(m.succeeded),fmt(m.issues.empty),pct(m.succeeded,m.calls),
         m.average_ms==null?"N/A":fmt(m.average_ms)+" ms",
         !m.calls?"No calls":m.latest_issue||"Success",
+        m.circuit_open_until?"Circuit open until "+new Date(m.circuit_open_until*1000).toLocaleTimeString():
+          m.empty_pause_until?"Empty until "+new Date(m.empty_pause_until*1000).toLocaleTimeString():"None",
         Object.entries(m.issues).map(([k,n])=>k.replaceAll("_"," ")+" × "+n).join(", ")||"None"]);
     }
   }
@@ -302,6 +304,11 @@ function table() {
     headers=["Model","Endpoint","Attempt success","Failures","Timed calls","P50","P95","P99"];
     for (const m of data.inference) rows.push([m.model,m.endpoint,rate(m),fmt(m.failed),fmt(m.samples),
       ...[m.p50,m.p95,m.p99].map(n=>n==null?"N/A":fmt(n)+" ms")]);
+  }
+  if (active==="first") {
+    headers=["Original model","Endpoint","Profile","Workspace","Work jobs","First success","First failures","Recovered","Eventual"];
+    for (const m of data.first_attempts.slice().sort(byJobs)) rows.push([m.model,m.endpoint,m.profile||"No profile",
+      m.workspace,fmt(m.jobs),pct(m.first,m.jobs),fmt(m.jobs-m.first),fmt(m.recovered),pct(m.succeeded,m.jobs)]);
   }
   if (active==="capacity") {
     headers=["Model","Endpoint","Workspace","Selection","Last hour","Free slots","GPU lease","Broker health","Queued","Est. wait"];
@@ -358,6 +365,7 @@ function table() {
     skills:"No completed skill jobs in this view. Try Tests only for comparisons.",
     workspaces:"No configured workspaces.", models:"No assigned models.",
     errors:"No failed jobs in this view.", tools:"No delegated tools configured.",
+    first:"No finished work with inference. Select Work or All jobs.",
     queue:"No active jobs."
   };
   view.replaceChildren(rows.length?grid:el("p",empty[active]||"No observations in this view.","empty"));

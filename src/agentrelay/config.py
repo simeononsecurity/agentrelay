@@ -50,6 +50,7 @@ class ModelPricing(TokenRates):
 
 
 class ModelConfig(ModelPricing):
+    preferred_profiles: list[Name] = Field(default_factory=list, max_length=64)
     preferred_for: Complexity | None = None
     embedding_dimensions: int | None = Field(default=None, ge=1, le=8192)
     vision: bool = False
@@ -89,6 +90,7 @@ class Endpoint(StrictModel):
     public_only: bool = False
     billing: Billing | None = None
     require_model_pin: bool = False
+    allow_insecure_broker_http: bool = False
     broker_health_urls: dict[Name, Annotated[str, Field(max_length=2048)]] = Field(
         default_factory=dict, max_length=16
     )
@@ -104,6 +106,7 @@ class Endpoint(StrictModel):
     pool: Name | None = None
     priority: int = Field(default=100, ge=0, le=1000)
     selection: SelectionMode = "auto"
+    profile_timeout_floor_s: float | None = Field(default=None, gt=0, le=600)
     adaptive_timeout_s: float | None = Field(default=None, gt=0, le=600)
     timeout_s: float = Field(default=60, gt=0, le=600)
     max_output_tokens: int = Field(default=2048, ge=128, le=32768)
@@ -128,6 +131,7 @@ class Endpoint(StrictModel):
                 or (
                     probe.scheme == "http"
                     and probe.hostname not in ("localhost", "127.0.0.1", "::1")
+                    and not self.allow_insecure_broker_http
                     and not self.allow_insecure_http
                 )
             ):
@@ -143,6 +147,10 @@ class Endpoint(StrictModel):
             raise ValueError(
                 "adaptive output requires auto OpenAI and ceiling >= max_output_tokens"
             )
+        if self.profile_timeout_floor_s is not None and (
+            not self.adaptive_timeout_s or self.profile_timeout_floor_s > self.timeout_s
+        ):
+            raise ValueError("profile timeout floor needs adaptive timeout and must fit timeout_s")
         if self.adaptive_timeout_s is not None and self.adaptive_timeout_s < self.timeout_s:
             raise ValueError("adaptive timeout ceiling must cover timeout_s")
         if self.unix_socket and (
@@ -319,6 +327,7 @@ class MCPServer(StrictModel):
 
 
 class MCPTool(StrictModel):
+    circuit_pause_s: int | None = Field(default=None, ge=10, le=3600)
     empty_pause_s: int | None = Field(default=None, ge=10, le=3600)
     server: Name
     name: str = Field(pattern=r"^[a-zA-Z0-9_.-]{1,128}$")
@@ -499,6 +508,18 @@ class Settings(StrictModel):
         for workspace in self.workspaces.values():
             if len(workspace.endpoints) > self.endpoint_limit:
                 raise ValueError("workspace endpoints exceed endpoint_limit")
+        for ep in self.endpoints.values():
+            for model in ep.models.values():
+                names = model.preferred_profiles
+                if len(names) != len(set(names)) or set(names) - self.profiles.keys():
+                    raise ValueError("unknown or duplicate preferred profile")
+                if names and (
+                    ep.selection != "auto"
+                    or model.embedding_dimensions
+                    or model.input_micros_per_million
+                    or model.output_micros_per_million
+                ):
+                    raise ValueError("preferred profiles require automatic unmetered chat")
         for alias, tool in self.mcp_tools.items():
             if tool.server not in self.mcp_servers or tool.constants.keys() & tool.bindings.keys():
                 raise ValueError("invalid MCP tool server or conflicting argument bindings")
@@ -780,6 +801,8 @@ class Settings(StrictModel):
             if server["unix_socket"] is None:
                 del server["unix_socket"]
         for tool in policy.get("mcp_tools", {}).values():
+            if tool["circuit_pause_s"] is None:
+                del tool["circuit_pause_s"]
             if tool["empty_pause_s"] is None:
                 del tool["empty_pause_s"]
             if not tool["url_hosts"]:
@@ -792,12 +815,16 @@ class Settings(StrictModel):
                 del endpoint[field]
             if not endpoint["require_model_pin"]:
                 del endpoint["require_model_pin"]
+            if not endpoint["allow_insecure_broker_http"]:
+                del endpoint["allow_insecure_broker_http"]
             if not endpoint["broker_health_urls"]:
                 del endpoint["broker_health_urls"]
             if endpoint["adaptive_output_tokens"] is None:
                 del endpoint["adaptive_output_tokens"]
             if endpoint["vision_load_s"] == 30:
                 del endpoint["vision_load_s"]
+            if endpoint["profile_timeout_floor_s"] is None:
+                del endpoint["profile_timeout_floor_s"]
             if endpoint["adaptive_timeout_s"] is None:
                 del endpoint["adaptive_timeout_s"]
             if endpoint["gpu_admission"] and endpoint["gpu_admission"]["capacity_file"] is None:
@@ -811,6 +838,8 @@ class Settings(StrictModel):
             if not endpoint["openai_stream_usage"]:
                 del endpoint["openai_stream_usage"]
             for model in endpoint["models"].values():
+                if not model["preferred_profiles"]:
+                    del model["preferred_profiles"]
                 if not model["preferred_for"]:
                     del model["preferred_for"]
                 if model["embedding_dimensions"] is None:
