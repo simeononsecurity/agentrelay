@@ -212,6 +212,7 @@ class Provider:
         self.endpoint = endpoint
         self.budget = budget
         self.latencies: list[int] = []
+        self.backend_model: str | None = None
 
     def settle_budget(self, counts: tuple[int | None, int | None]) -> None:
         if self.budget is not None:
@@ -423,7 +424,7 @@ class Provider:
         tools: list[dict[str, Any]],
     ) -> tuple[str, dict[str, Any]]:
         anthropic = self.endpoint.protocol == "anthropic"
-        payload: dict[str, Any] = {"model": model}
+        payload: dict[str, Any] = {"model": self.backend_model or model}
         if anthropic:
             path = "/messages"
             payload.update(

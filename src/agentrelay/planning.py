@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 from pydantic import BaseModel
 
-from . import brokers, embeddings, profiles, reliability, skills
+from . import admission, brokers, embeddings, profiles, reliability, skills
 from .admission import gpu_admission
 from .domain import (
     Assignment,
@@ -180,6 +180,7 @@ def suggestion(settings, workspace, options, task, profile):
 
 
 class Recommendation(BaseModel):
+    gpu_placement: str | None = None
     suggested_skill: SkillAdvice | None = None
     complexity: str | None = None
     workspace: str
@@ -210,7 +211,10 @@ def recommend(
     task=None,
 ):
     settings = relay.settings
-    unavailable = brokers.unavailable(brokers.snapshot(settings, relay.store.directory))
+    states = brokers.snapshot(settings, relay.store.directory)
+    unavailable = brokers.unavailable(states)
+    held = relay.store.reserved_resources(settings)
+    global_limit = settings.global_max_active or settings.max_active
     load = relay.store.running_load()
     active = Counter(e for e, _ in load)
     pools = Counter(settings.endpoints[e].pool for e, _ in load if e in settings.endpoints)
@@ -306,7 +310,7 @@ def recommend(
         minimum = ws.adaptive_min_samples or 5
         stats = routing_history(relay.store, name, owner, category, selected, minimum)
 
-        def plan(counts, shared):
+        def plan(counts, shared, reserved):
             return select_route(
                 req,
                 routes,
@@ -316,15 +320,16 @@ def recommend(
                 {},
                 0,
                 unavailable=unavailable,
+                placements=admission.placements(settings, reserved, states, req),
                 health=health,
                 performance=stats,
                 min_samples=minimum,
             )
 
-        choice = plan(active, pools)
+        choice = plan(active, pools, held)
         saturated = not choice.route
         if saturated:
-            choice = plan({}, {})
+            choice = plan({}, {}, set())
         if not choice.route:
             continue
         r = choice.route
@@ -334,9 +339,7 @@ def recommend(
         proven = samples >= minimum
         busy = r.endpoint in health.busy or key in health.paused
         limit = ws.budget.max_concurrent
-        blocked = (
-            saturated or (limit and current[name] >= limit) or len(load) >= settings.max_active
-        )
+        blocked = saturated or (limit and current[name] >= limit) or len(load) >= global_limit
         availability = "busy" if busy else "capacity" if blocked else "available"
         with relay.store.connect() as conn:
             ahead = conn.execute(
@@ -349,7 +352,7 @@ def recommend(
         if run is not None and not busy:
             slots = min(
                 limit or settings.max_active,
-                settings.max_active,
+                global_limit,
                 r.config.capacity,
                 settings.pools[r.config.pool].capacity if r.config.pool else 32,
             )
@@ -370,6 +373,7 @@ def recommend(
             Recommendation(
                 workspace=name,
                 suggested_skill=advice,
+                gpu_placement=choice.decision.gpu_placement,
                 profile=selected,
                 endpoint=r.endpoint,
                 model=r.model,

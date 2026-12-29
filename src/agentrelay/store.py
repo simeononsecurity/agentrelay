@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
+from . import admission
 from .domain import (
     CheckResult,
     FailureKind,
@@ -567,6 +568,10 @@ class Store:
                 )
             ]
 
+    def reserved_resources(self, settings):
+        with self.connect() as conn:
+            return admission.reserved(conn, settings)
+
     def claim(
         self,
         job_id: str,
@@ -583,10 +588,26 @@ class Store:
         saturated: list[tuple[tuple[str, ...], int]] | None = None,
         min_queue_age: int = 0,
         prior_routing: str | None = None,
+        settings=None,
     ) -> bool:
         with self.connect() as conn:
-            if self.distributed or saturated:
+            cfg = settings.endpoints.get(endpoint) if settings else None
+            global_limit = settings.global_max_active if settings else None
+            locked = bool(
+                self.distributed or saturated or global_limit or (cfg and cfg.gpu_resources)
+            )
+            if locked:
                 conn.execute("BEGIN IMMEDIATE")
+            if (
+                global_limit
+                and conn.execute("SELECT COUNT(*) FROM jobs WHERE status='running'").fetchone()[0]
+                >= global_limit
+            ):
+                return False
+            if cfg and cfg.gpu_resources:
+                needed = admission.resources(cfg, routing.gpu_placement if routing else None)
+                if not admission.reserved(conn, settings).isdisjoint(needed):
+                    return False
             # Recheck the load under the claim lock. Another worker may have finished
             # after this worker took its scheduling snapshot.
             if saturated:
@@ -600,8 +621,8 @@ class Store:
                     ).fetchall()
                     if len(active) < minimum:
                         return False
-            if self.distributed:
-                if worker_id is None:
+            if locked:
+                if self.distributed and worker_id is None:
                     raise RelayError("a distributed claim requires a worker identity")
                 limits = [
                     ("endpoint = ?", (endpoint,), endpoint_limit),
@@ -642,7 +663,7 @@ class Store:
                     prior_routing,
                 ),
             )
-            if self.distributed or saturated:
+            if locked:
                 conn.commit()
             return change.rowcount == 1
 

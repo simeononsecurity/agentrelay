@@ -185,6 +185,59 @@ The dashboard’s First attempts table counts finished work with a model request
 
 A paused required alias rejects new submissions and blocks queued calls. Optional calls receive an unavailable result. Read `empty_pause_until` and `circuit_open_until` in `get_mcp_health` for independent UTC Unix expiries. Empty results never trip the dependency breaker. The dashboard shows the latest active pause across callers. Recommendations omit paused tools. Tests neither trip nor reset the pause. The next eligible work request after expiry tries the source again.
 
+### GPU-aware parallel scheduling
+
+Set `max_active` per worker and `global_max_active` across the queue. The global
+limit is optional. Define these keys before the first TOML table. For example,
+merge these settings into a configuration with two local chat endpoints.
+
+```toml
+max_active = 2
+global_max_active = 2
+
+[workspaces.general.budget]
+max_concurrent = 2
+
+[endpoints.large]
+local = true
+base_url = "https://gateway.example/v1"
+capacity = 1
+gpu_resources = ["board_a", "board_b", "peer"]
+broker_health_urls = { primary = "https://broker.example/health" }
+isolated_backend = { model = "large-fixed", resources = ["board_a", "board_b"], broker = "primary" }
+models = { "large-pool" = {} }
+
+[endpoints.small]
+local = true
+base_url = "https://gateway.example/v1"
+capacity = 1
+gpu_resources = ["peer"]
+models = { "small-pool" = {} }
+```
+
+- Use the same opaque resource label wherever two routes share hardware. Include
+  every possible fallback. A job on `large-pool` reserves all three resources.
+  A job on `large-fixed` leaves `peer` available for the small model.
+- For isolated placement, set `text_only = true` and include `large` in both
+  `endpoints` and `local_recovery` under `[workspaces.general]`. The endpoint must
+  be automatic, local, unmetered and serve one OpenAI-compatible chat model.
+  The operator must verify the replica serves the same model with matching
+  limits and no fallback outside its listed resources. Use `only_on_conflict = true`
+  inside `isolated_backend` to prefer the full pool until resources overlap.
+- Only standalone, unpinned built-in text jobs qualify. Explicit pins, linked jobs,
+  evaluations, repository work, attachments requiring preprocessing and MCP calls
+  retain the full pool. A configured replica probe must report ready. Configured
+  GPU leases must report resident or unleased for isolated placement.
+- Workers check limits and reserve resources in the same database transaction.
+  A blocked job leaves unrelated jobs eligible. Reservations end when a job
+  leaves running state. A GPU conflict alone never triggers paid overflow.
+  Drain the queue before changing mappings. Keep mappings identical on all workers.
+- Check **Capacity** or `recommend_delegation` for estimated placement and job
+  `routing.gpu_placement` for the recorded choice. Catalog `gpu_conflict` refers
+  to the full pool. The gateway receives the replica ID while clients see the
+  configured model. Labels describe AgentRelay reservations. External load still
+  needs broker or lease monitoring. The worker never writes GPU leases or power settings.
+
 ### Broker health
 
 Set `broker_health_urls = { primary = "http://127.0.0.1:8080/health" }` in an endpoint table to enable monitoring. Use operator-controlled, read-only URLs without credentials, queries or fragments. Choose generic aliases suitable for display. Worker requests use no provider credentials, cookies, redirects or environment proxies. Each probe has a two-second deadline and an 8 KiB JSON limit. The worker waits five seconds between probes per URL.

@@ -5,7 +5,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import get_args
 
-from . import brokers
+from . import admission, brokers
 from .admission import gpu_admission
 from .domain import FailureKind, Orchestrator, RouteReason, TaskClass
 
@@ -45,6 +45,7 @@ WITH facts AS (
                OR error='no eligible route has a worker credential; check config'
                THEN 'authentication'
              WHEN error LIKE 'endpoint returned HTTP 5__; admission'
+               OR error='no GPU admission before dispatch deadline'
                THEN 'admission'
              WHEN error LIKE 'endpoint returned HTTP 5__; connectivity'
                OR error IN ('endpoint transport failed','broker unavailable for recovery',
@@ -277,6 +278,7 @@ def breakdown(conn, args, spaces, series, total):
 
 
 def capacity(conn, settings, spaces, end):
+    held = admission.reserved(conn, settings)
     states = brokers.snapshot(settings, Path(settings.state_dir))
     unavailable = brokers.unavailable(states)
     active = Counter()
@@ -330,7 +332,8 @@ def capacity(conn, settings, spaces, end):
         if not granted:
             continue
         state = gpu_admission(cfg.gpu_admission)
-        free = min(cfg.capacity - active[e], settings.max_active - sum(active.values()))
+        global_limit = settings.global_max_active or settings.max_active
+        free = min(cfg.capacity - active[e], global_limit - sum(active.values()))
         if cfg.pool:
             free = min(
                 free,
@@ -343,18 +346,26 @@ def capacity(conn, settings, spaces, end):
             )
         for model in cfg.models:
             for w in granted:
-                limit = settings.workspaces[w].budget.max_concurrent or settings.max_active
+                ws = settings.workspaces[w]
+                limit = ws.budget.max_concurrent or global_limit
+                placement = admission.placement(
+                    cfg,
+                    held,
+                    states.get(e, {}),
+                    allow_isolated=ws.text_only and e in ws.local_recovery,
+                )
+                blocked = state == "busy" or e in unavailable or placement == "blocked"
                 idle = max(0, min(free, limit - running[w]))
                 run = runtimes.get((e, model))
                 slots = min(
                     cfg.capacity,
                     limit,
-                    settings.max_active,
+                    global_limit,
                     settings.pools[cfg.pool].capacity if cfg.pool else cfg.capacity,
                 )
                 wait = (
                     None
-                    if run is None or state == "busy" or e in unavailable
+                    if run is None or blocked
                     else round(run * math.ceil(max(0, queued[w] + 1 - idle) / slots), 1)
                 )
                 outcome, age = recent.get((w, e, model), ("unknown", None))
@@ -366,7 +377,8 @@ def capacity(conn, settings, spaces, end):
                         endpoint=e,
                         model=model,
                         selection=cfg.selection,
-                        available=idle if state != "busy" and e not in unavailable else 0,
+                        available=0 if blocked else idle,
+                        gpu_placement=placement,
                         brokers=states.get(e, {}),
                         admission=state,
                         queued=queued[w],

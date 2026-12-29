@@ -337,7 +337,7 @@ worker_workspaces = ["demo"]
 worker_runners = ["builtin", "opencode"]
 ```
 
-Use the same job policy on the listener and every worker. Put each configured checkout at the same path on hosts eligible for the workspace and make submitted commits available on those hosts. Set worker-specific endpoint, workspace, and runner allowlists in each worker's copy. `max_active` applies per worker. Endpoint, shared-pool, and workspace limits apply across workers.
+Use the same job policy on the listener and every worker. Put each configured checkout at the same path on hosts eligible for the workspace and make submitted commits available on those hosts. Set worker-specific endpoint, workspace, and runner allowlists in each worker's copy. `max_active` applies per worker. Endpoint, shared-pool, workspace and optional `global_max_active` limits apply across workers. See [GPU-aware parallel scheduling](operators.md#gpu-aware-parallel-scheduling) for overlapping pools.
 
 A worker holds a renewable 30-second job lease. If the lease expires, another worker records the job as interrupted. AgentRelay rejects late results from expired workers and leaves interrupted jobs available for review and explicit resubmission.
 

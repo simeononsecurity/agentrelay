@@ -12,7 +12,7 @@ from uuid import uuid4
 import httpx
 from pydantic import ValidationError
 
-from . import brokers, embeddings, grants, profiles, reliability, skills, tool_access
+from . import admission, brokers, embeddings, grants, profiles, reliability, skills, tool_access
 from .admission import gpu_admission
 from .combined import combine
 from .controls import BudgetExceeded, BudgetMeter
@@ -159,7 +159,13 @@ class Worker:
             config = self.settings.endpoints.get(endpoint)
             if config and config.pool:
                 occupied_pools[config.pool] += count
-        unavailable = brokers.unavailable(brokers.snapshot(self.settings, self.store.directory))
+        states = brokers.snapshot(self.settings, self.store.directory)
+        unavailable = brokers.unavailable(states)
+        held = self.store.reserved_resources(self.settings)
+        if self.settings.global_max_active:
+            remaining = min(remaining, self.settings.global_max_active - len(load))
+            if remaining <= 0:
+                return
         health_by_owner = {}
         task_stats = {}
         for row in self.store.pending():
@@ -202,6 +208,7 @@ class Worker:
                     None,
                     None,
                     worker_id=self.id,
+                    settings=self.settings,
                     workspace=request.workspace,
                     workspace_limit=workspace_limit,
                 ):
@@ -331,6 +338,7 @@ class Worker:
                             if gpu_admission(self.settings.endpoints[name].gpu_admission) == "busy"
                         )
                     health = health_by_owner[scope]
+                placements = admission.placements(self.settings, held, states, request)
                 if prior and not request.endpoint and not request.model:
                     alternatives = [r for r in routes if r.endpoint != prior.retry.endpoint]
                     if alternatives:
@@ -343,6 +351,7 @@ class Worker:
                             self.cooldown_until,
                             time.monotonic(),
                             unavailable=unavailable,
+                            placements=placements,
                             health=health,
                             performance=stats,
                             min_samples=workspace.adaptive_min_samples or 5,
@@ -358,6 +367,7 @@ class Worker:
                     self.cooldown_until,
                     time.monotonic(),
                     unavailable=unavailable,
+                    placements=placements,
                     evidence=measured,
                     min_samples=workspace.adaptive_min_samples
                     if adaptive
@@ -378,12 +388,19 @@ class Worker:
                     if (
                         not self.store.distributed
                         and routes
-                        and all(r.endpoint in unavailable for r in routes)
                         and time.time() - row["submitted_at"] >= self.settings.max_runtime_s
-                    ):
-                        self.store.reject(
-                            job_id, "no healthy broker before dispatch deadline", kind="provider"
+                        and all(held.isdisjoint(r.config.gpu_resources) for r in routes)
+                        and all(
+                            r.endpoint in unavailable or placements.get(r.endpoint) == "blocked"
+                            for r in routes
                         )
+                    ):
+                        message = (
+                            "no healthy broker before dispatch deadline"
+                            if all(r.endpoint in unavailable for r in routes)
+                            else "no GPU admission before dispatch deadline"
+                        )
+                        self.store.reject(job_id, message, kind="provider")
                     continue
                 selection = variants[route.model_config.preferred_for == "simple"]
                 tokens, wire = size_for(route)
@@ -436,6 +453,7 @@ class Worker:
                             self.cooldown_until,
                             time.monotonic(),
                             unavailable=unavailable,
+                            placements=admission.placements(self.settings, held, states, auto),
                             health=health,
                             performance=stats,
                             min_samples=workspace.adaptive_min_samples,
@@ -475,6 +493,7 @@ class Worker:
                     decision,
                     worker_id=self.id,
                     prior_routing=row["routing"],
+                    settings=self.settings,
                     endpoint_limit=1
                     if (
                         health
@@ -496,6 +515,7 @@ class Worker:
                         job_id, request, commit, route, clients[route.endpoint], decision, elapsed
                     )
                 )
+                held.update(admission.resources(route.config, decision.gpu_placement))
                 occupied[route.endpoint] += 1
                 if route.config.pool:
                     occupied_pools[route.config.pool] += 1
@@ -586,6 +606,8 @@ class Worker:
                         else route.config
                     )
                     provider = Provider(client, config, budget)
+                    if decision and decision.gpu_placement == "isolated":
+                        provider.backend_model = config.isolated_backend.model
                     if decision:
                         provider.latencies = decision.latency_ms
                     if route.model_config.embedding_dimensions:

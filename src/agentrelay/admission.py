@@ -93,3 +93,91 @@ def gpu_admission(config: GpuAdmission | None) -> Admission:
     if hint == "unleased" and owned:
         return "unleased"
     return "resident" if owned == len(config.gpu_ids) else "unknown" if owned else "unleased"
+
+
+def resources(endpoint, placement):
+    """Unknown and legacy placements conservatively reserve the entire pool."""
+    if placement == "isolated" and endpoint.isolated_backend:
+        return endpoint.isolated_backend.resources
+    return endpoint.gpu_resources
+
+
+def reserved(conn, settings):
+    held = set()
+    if not any(ep.gpu_resources for ep in settings.endpoints.values()):
+        return held
+    for name, placement in conn.execute(
+        """SELECT endpoint, json_extract(routing, '$.gpu_placement')
+           FROM jobs WHERE status='running' AND endpoint IS NOT NULL"""
+    ):
+        if name in settings.endpoints:
+            held.update(resources(settings.endpoints[name], placement))
+    return held
+
+
+def can_isolate(request, workspace):
+    """Backend aliases apply only to unpinned built-in standalone text."""
+    a = request.assignment
+    return bool(
+        workspace
+        and request.mode == "complete"
+        and request.runner == "builtin"
+        and not request.endpoint
+        and not request.model
+        and not request.evaluation
+        and not request.grant_id
+        and not (
+            a
+            and (
+                a.mcp
+                or a.image_base64
+                or a.pdf_base64
+                or a.values
+                or a.texts
+                or a.public_query
+                or a.parent_job_id
+            )
+        )
+    )
+
+
+def placement(cfg, held, reports, *, allow_isolated):
+    """Use one verified replica or reserve every backend reachable via the proxy."""
+    if not cfg.gpu_resources:
+        return None
+    conflict = not held.isdisjoint(cfg.gpu_resources)
+    target = cfg.isolated_backend
+    lease = gpu_admission(cfg.gpu_admission) if cfg.gpu_admission else None
+    if (
+        target
+        and allow_isolated
+        and (conflict or not target.only_on_conflict)
+        and held.isdisjoint(target.resources)
+        and (not target.broker or reports.get(target.broker) == "ready")
+        and lease in (None, "resident", "unleased")
+    ):
+        return "isolated"
+    if conflict:
+        return "blocked"
+    # A busy lease prevents fixed GPU dispatch. A pool may still have a ready peer.
+    if lease == "busy" and not any(
+        state == "ready" and target and target.broker and alias != target.broker
+        for alias, state in reports.items()
+    ):
+        return "blocked"
+    return "shared"
+
+
+def placements(settings, held, states, request):
+    workspace = settings.workspaces.get(request.workspace)
+    eligible = can_isolate(request, workspace)
+    return {
+        name: placement(
+            cfg,
+            held,
+            states.get(name, {}),
+            allow_isolated=eligible and name in workspace.local_recovery,
+        )
+        for name, cfg in settings.endpoints.items()
+        if cfg.gpu_resources
+    }

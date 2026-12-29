@@ -119,7 +119,7 @@ Select **Work only** to exclude tests. The [stage metrics](docs/operators.md#suc
 
 Use **Browse models** to search the [provider catalog](docs/operators.md#model-catalog-and-endpoint-slots), including unused routes. The slot meter counts configured endpoints. One endpoint supports up to 100 compatible models. The default limit is 128 endpoints, configurable up to 512.
 
-Open **Model activity** for assigned jobs and **Capacity** for individual broker states. Use **MCP health** to distinguish empty results from timeouts and permission failures.
+Open **Model activity** for assigned jobs and **Capacity** for individual broker states and [GPU placement](docs/operators.md#gpu-aware-parallel-scheduling). Use **MCP health** to distinguish empty results from timeouts and permission failures.
 
 Open **Skips** for a breakdown by reason and orchestrator. In this synthetic example, nine of 16 skipped assignments required a model outside the available catalog. None of the 16 reached inference.
 

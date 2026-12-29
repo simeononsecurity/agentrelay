@@ -311,10 +311,10 @@ function table() {
       m.workspace,fmt(m.jobs),pct(m.first,m.jobs),fmt(m.jobs-m.first),fmt(m.recovered),pct(m.succeeded,m.jobs)]);
   }
   if (active==="capacity") {
-    headers=["Model","Endpoint","Workspace","Selection","Last hour","Free slots","GPU lease","Broker health","Queued","Est. wait"];
+    headers=["Model","Endpoint","Workspace","Selection","Last hour","Free slots","GPU lease","GPU placement","Broker health","Queued","Est. wait"];
     for (const m of data.capacity) rows.push([m.model,m.endpoint,m.workspace,m.selection,
       m.age_s==null?"Unknown":m.latest+" · "+fmt(m.age_s)+"s ago",fmt(m.available),
-      m.admission,Object.entries(m.brokers||{}).map(([k,v])=>k+" · "+v).join(", ")||"Off",
+      m.admission,m.gpu_placement||"Unmanaged",Object.entries(m.brokers||{}).map(([k,v])=>k+" · "+v).join(", ")||"Off",
       fmt(m.queued),m.wait==null?"N/A":fmt(m.wait)+"s"]);
   }
   if (["routing","clients","tasks"].includes(active)) {

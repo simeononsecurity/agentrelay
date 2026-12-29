@@ -202,7 +202,9 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
     ) -> list[RouteInfo]:
         """Check workspace_health, broker_health and gpu_admission before routing.
         Match preferred_profiles before preferred_for on healthy models.
-        Broker checks require one ready alias.
+        Broker checks require one ready alias. Compare global_active with global_capacity.
+        gpu_conflict marks overlapping pool resources. Eligible unpinned text jobs
+        may use an isolated replica. Check recommend_delegation for placement.
 
         Prefer proven alternatives or leave both pins unset. Unknown is not ready evidence.
         Recent samples measure provider availability, not answer quality. Pins override advice.

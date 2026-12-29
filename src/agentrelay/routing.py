@@ -1,7 +1,7 @@
 from collections.abc import Mapping
 from typing import NamedTuple
 
-from . import brokers
+from . import admission, brokers
 from .admission import gpu_admission
 from .config import Pool, ProviderBackoff, Settings
 from .domain import (
@@ -113,7 +113,9 @@ def catalog_health(
     """Expose aggregate capacity and caller-visible history only, without inference."""
     from collections import Counter
 
-    active = Counter(endpoint for endpoint, _ in store.running_load() if endpoint)
+    load = store.running_load()
+    active = Counter(endpoint for endpoint, _ in load if endpoint)
+    held = store.reserved_resources(settings)
     admissions = {
         name: gpu_admission(settings.endpoints[name].gpu_admission)
         for name in {e for w in owners for e in settings.workspaces[w].endpoints}
@@ -125,6 +127,9 @@ def catalog_health(
         row.broker_health = states.get(row.endpoint, {})
         row.gpu_admission = admissions[row.endpoint]
         row.active = active[row.endpoint]
+        row.global_active = len(load)
+        row.global_capacity = settings.global_max_active
+        row.gpu_conflict = not held.isdisjoint(settings.endpoints[row.endpoint].gpu_resources)
         if row.pool:
             row.pool_active = sum(
                 active[n] for n, e in settings.endpoints.items() if e.pool == row.pool
@@ -171,8 +176,21 @@ def catalog_health(
                 metrics.advice = "missing_credential"
             elif row.endpoint in unavailable or row.gpu_admission == "busy" or key in health.paused:
                 metrics.advice = "avoid"
-            elif row.active >= row.capacity or (
-                row.pool_active is not None and row.pool_active >= row.pool_capacity
+            elif (
+                (settings.global_max_active and len(load) >= settings.global_max_active)
+                or (
+                    workspace.budget.max_concurrent
+                    and sum(w == name for _, w in load) >= workspace.budget.max_concurrent
+                )
+                or admission.placement(
+                    settings.endpoints[row.endpoint],
+                    held,
+                    row.broker_health,
+                    allow_isolated=row.endpoint in workspace.local_recovery and workspace.text_only,
+                )
+                == "blocked"
+                or row.active >= row.capacity
+                or (row.pool_active is not None and row.pool_active >= row.pool_capacity)
             ):
                 metrics.advice = "capacity"
             elif avoiding and key in health.proven:
@@ -218,6 +236,7 @@ def select_route(
     health: Health | None = None,
     performance: Mapping | None = None,
     unavailable: set[str] | None = None,
+    placements: Mapping[str, str | None] | None = None,
 ) -> Selection:
     groups: dict[str, list[Route]] = {}
     for route in routes:
@@ -241,6 +260,8 @@ def select_route(
             state = "credential_missing"
         elif unavailable and name in unavailable:
             state = "broker_unavailable"
+        elif placements and placements.get(name) == "blocked":
+            state = "gpu_conflict"
         elif active >= config.capacity:
             state = "capacity"
         elif pool_active is not None and pool_capacity is not None and pool_active >= pool_capacity:
@@ -300,6 +321,7 @@ def select_route(
             cooldown_until,
             now,
             unavailable=unavailable,
+            placements=placements,
         )
         if extra.route and extra.decision:
             extra.decision.reason = "capacity_overflow"
@@ -499,6 +521,7 @@ def select_route(
     return Selection(
         chosen,
         RouteDecision(
+            gpu_placement=placements.get(chosen.endpoint) if placements else None,
             complexity=level,
             pricing=chosen.model_config.pricing(),
             expected_run_s=expected,

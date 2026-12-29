@@ -84,7 +84,18 @@ class GpuAdmission(StrictModel):
         return self
 
 
+class IsolatedBackend(StrictModel):
+    """Operator-approved, same-model target with no fallback outside its resources."""
+
+    model: ModelId
+    resources: list[Name] = Field(min_length=1, max_length=32)
+    broker: Name | None = None
+    only_on_conflict: bool = False
+
+
 class Endpoint(StrictModel):
+    gpu_resources: list[Name] = Field(default_factory=list, max_length=32)
+    isolated_backend: IsolatedBackend | None = None
     provider: ProviderLabel | None = None
     local: bool = False
     public_only: bool = False
@@ -117,6 +128,34 @@ class Endpoint(StrictModel):
 
     @model_validator(mode="after")
     def check_url(self) -> "Endpoint":
+        if self.gpu_resources and (
+            self.capacity != 1
+            or len(set(self.gpu_resources)) != len(self.gpu_resources)
+            or self.selection == "overflow"
+        ):
+            raise ValueError("exclusive GPU resources require unique names and capacity one")
+        target = self.isolated_backend
+        if target:
+            model = next(iter(self.models.values()))
+            if (
+                len(self.models) != 1
+                or self.selection != "auto"
+                or self.protocol != "openai"
+                or model.embedding_dimensions
+                or self.billing
+                or not self.local
+                or model.input_micros_per_million
+                or model.output_micros_per_million
+                or target.model in self.models
+                or not re.fullmatch(r"[a-zA-Z0-9._:/-]+", target.model)
+                or len(set(target.resources)) != len(target.resources)
+                or not set(target.resources) < set(self.gpu_resources)
+                or (target.broker is not None and target.broker not in self.broker_health_urls)
+            ):
+                raise ValueError(
+                    "isolated backend needs a local unmetered chat route, "
+                    "an exact replica, a known probe and a strict resource subset"
+                )
         if self.require_model_pin and self.selection != "explicit":
             raise ValueError("require_model_pin requires explicit selection")
         for address in self.broker_health_urls.values():
@@ -482,6 +521,7 @@ class Settings(StrictModel):
     profiles: dict[Name, Profile] = Field(default_factory=dict, max_length=64)
     state_dir: str = ".agentrelay"
     max_active: int = Field(default=8, ge=1, le=64)
+    global_max_active: int | None = Field(default=None, ge=1, le=4096)
     max_queue: int = Field(default=100, ge=1, le=1000)
     max_turns: int = Field(default=12, ge=1, le=40)
     max_runtime_s: float = Field(default=600, gt=0, le=3600)
@@ -788,6 +828,8 @@ class Settings(StrictModel):
                 "worker_runners",
             }
         )
+        if self.global_max_active is None:
+            del policy["global_max_active"]
         if self._skills:
             policy["skill_versions"] = {k: v.version for k, v in self._skills.items()}
         if not policy["profile_sandbox"]:
@@ -813,6 +855,10 @@ class Settings(StrictModel):
             # Labels describe operator policy. Only pin enforcement changes admission.
             for field in ("provider", "local", "public_only", "billing"):
                 del endpoint[field]
+            if not endpoint["gpu_resources"]:
+                del endpoint["gpu_resources"]
+            if not endpoint["isolated_backend"]:
+                del endpoint["isolated_backend"]
             if not endpoint["require_model_pin"]:
                 del endpoint["require_model_pin"]
             if not endpoint["allow_insecure_broker_http"]:

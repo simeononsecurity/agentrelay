@@ -40,6 +40,7 @@ RouteState = Literal[
     "credential_missing",
     "capacity",
     "shared_pool_capacity",
+    "gpu_conflict",
     "cooldown",
     "broker_unavailable",
 ]
@@ -268,6 +269,9 @@ class SkillRating(StrictModel):
 
 
 class RouteDecision(BaseModel):
+    gpu_placement: Literal["shared", "isolated"] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     skill_rating: SkillRating | None = Field(default=None, exclude_if=lambda v: v is None)
     skill_control: bool = Field(default=False, exclude_if=lambda v: not v)
     skill_versions: dict[Name, SkillDigest] = Field(
@@ -402,6 +406,9 @@ class ModelHealth(BaseModel):
 
 
 class RouteInfo(BaseModel):
+    gpu_conflict: bool = False
+    global_active: int = 0
+    global_capacity: int | None = None
     provider: ProviderLabel | None = None
     local: bool = False
     public_only: bool = False

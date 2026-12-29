@@ -425,3 +425,9 @@ def test_postgres_dependency_pause_across_workers(postgres, tmp_path):
     assert any(
         r["circuit_open_until"] for r in dashboard.snapshot(policy, second.postgres)["tools"]
     )
+
+
+def test_gpu_reservations_across_workers(postgres, tmp_path):
+    from test_gpu_scheduling import exercise_atomic_limits, policy
+
+    exercise_atomic_limits(*postgres, Settings.model_validate(policy(tmp_path)))
