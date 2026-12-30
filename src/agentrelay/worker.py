@@ -79,6 +79,7 @@ class Worker:
         self.id = uuid4().hex
         self.running: dict[str, Running] = {}
         self.cooldown_until: dict[str, float] = {}
+        self._blocked_since: dict[str, float] = {}
 
     async def run(
         self, stop: asyncio.Event, transport: httpx.AsyncBaseTransport | None = None
@@ -134,6 +135,9 @@ class Worker:
                         self.store.forget_worker(self.id)
 
     def tick(self, clients: dict[str, httpx.AsyncClient]) -> None:
+        # Only consecutive external admission failures count. A full worker, an
+        # internal reservation or a cancelled job drops the previous observation.
+        previously_blocked, self._blocked_since = self._blocked_since, {}
         for job_id, entry in tuple(self.running.items()):
             if entry.task.done():
                 del self.running[job_id]
@@ -388,13 +392,17 @@ class Worker:
                     if (
                         not self.store.distributed
                         and routes
-                        and time.time() - row["submitted_at"] >= self.settings.max_runtime_s
                         and all(held.isdisjoint(r.config.gpu_resources) for r in routes)
                         and all(
                             r.endpoint in unavailable or placements.get(r.endpoint) == "blocked"
                             for r in routes
                         )
                     ):
+                        now = time.monotonic()
+                        since = previously_blocked.get(job_id, now)
+                        if now - since < self.settings.max_runtime_s:
+                            self._blocked_since[job_id] = since
+                            continue
                         message = (
                             "no healthy broker before dispatch deadline"
                             if all(r.endpoint in unavailable for r in routes)

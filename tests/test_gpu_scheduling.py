@@ -255,6 +255,33 @@ def test_sqlite_atomic_conflicts(tmp_path):
     exercise_atomic_limits(db, db, Settings.model_validate(policy(tmp_path)))
 
 
+def test_queue_age_does_not_consume_gpu_admission_window(tmp_path, monkeypatch):
+    cfg = policy(tmp_path)
+    cfg["endpoints"]["large"]["gpu_admission"] = dict(
+        directory="/leases", runtime_id="fixture", gpu_ids=[0]
+    )
+    relay = make_relay(tmp_path, cfg)
+    monkeypatch.setattr(admission, "gpu_admission", lambda _: "busy")
+    worker = Worker(relay)
+    job = asyncio.run(relay.submit(request(endpoint="large")))
+    with relay.store.connect() as conn:
+        conn.execute("UPDATE jobs SET submitted_at=submitted_at-1370 WHERE id=?", (job.id,))
+    worker.tick({})
+    assert relay.store.job(job.id).status == "queued"
+
+    async def verify():
+        monkeypatch.setattr(admission, "gpu_admission", lambda _: "resident")
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _: completion("done"))
+        ) as client:
+            worker.tick({"large": client})
+            await worker.running[job.id].task
+        result = relay.store.job(job.id)
+        assert result.status == "succeeded" and result.endpoint == "large"
+
+    asyncio.run(verify())
+
+
 def test_external_busy_lease_expires_without_inference(tmp_path, monkeypatch):
     cfg = policy(tmp_path)
     cfg["endpoints"]["large"]["gpu_admission"] = dict(
@@ -266,8 +293,7 @@ def test_external_busy_lease_expires_without_inference(tmp_path, monkeypatch):
     worker = Worker(relay)
     worker.tick({})
     assert relay.store.job(job.id).status == "queued"
-    with relay.store.connect() as conn:
-        conn.execute("UPDATE jobs SET submitted_at=submitted_at-601 WHERE id=?", (job.id,))
+    worker._blocked_since[job.id] -= 601
     worker.tick({})
     failed = relay.store.job(job.id)
     assert failed.status == "failed" and failed.usage.requests == 0

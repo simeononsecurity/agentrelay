@@ -131,7 +131,7 @@ Call `recommend_delegation` with an optional workspace and profile. No task text
 
 - Choose `coding`, `reasoning`, `research`, `tools`, `vision` or `embeddings`. Use `tools` for delegated MCP, including research through connectors. Use `research` for native public sources. For reviewer, document and analyst roles, select `reasoning` with the exact profile. Estimates reserve the configured output window when checking context fit.
 - Each result suggests an authorized workspace, profile where applicable and automatic model route. Verify project identity before submitting. Temporary grants, explicit routes and overflow are excluded.
-- Supply both token counts for estimated and reference costs in USD microdollars. Unknown values stay null. Wait estimates combine measured queue delay with a rough count of queued work and available slots. Completion estimates add typical successful runtime. Estimates reserve no capacity. The worker checks current credentials, budgets and cooldowns at dispatch.
+- Supply both token counts for estimated and reference costs in USD microdollars. Unknown values stay null. Wait estimates use your queued jobs in the workspace, current free slots and typical successful runtime. An idle route with enough samples and no queue ahead shows zero queue delay. Completion estimates add runtime. Other callers, model loading and external GPU activity still affect dispatch. Estimates reserve no capacity.
 - Adaptive routing defaults to five comparable samples. Set `adaptive_min_samples` from 3 to 100 in each workspace. Configure the worker and listener identically.
 - For unpinned work, prefer eligible alternatives around reported GPU contention or paused routes. Within the best available priority, compare completion rates after all peers reach the threshold. Until then, prefer measured peers with at least 90% success over unknown peers. Favor shorter successful runtimes on ties. Explicit pins and existing benchmark policies keep precedence.
 - Scores use 30 days of classified work per owner, workspace, task category and model route. Tool success also requires a recorded successful lookup. Pre-upgrade jobs, tests, evaluations, cancellations and policy rejections stay out of these scores. The general endpoint scorecard still describes all traffic.
@@ -231,6 +231,10 @@ models = { "small-pool" = {} }
 - Workers check limits and reserve resources in the same database transaction.
   A blocked job leaves unrelated jobs eligible. Reservations end when a job
   leaves running state. A GPU conflict alone never triggers paid overflow.
+  The single-worker scheduler starts the external GPU or broker timeout on
+  the first observed block. The timeout uses `max_runtime_s` and resets when
+  local capacity prevents a check or the worker restarts. Retries still share
+  the original execution deadline.
   Drain the queue before changing mappings. Keep mappings identical on all workers.
 - Check **Capacity** or `recommend_delegation` for estimated placement and job
   `routing.gpu_placement` for the recorded choice. Catalog `gpu_conflict` refers

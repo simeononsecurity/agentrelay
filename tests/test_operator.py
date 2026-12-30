@@ -15,7 +15,7 @@ from agentrelay import dashboard, tool_access
 from agentrelay.config import Settings, Workspace
 from agentrelay.domain import JobRequest, RelayError, Usage
 from agentrelay.mcp_server import create_server
-from agentrelay.planning import performance, task_class
+from agentrelay.planning import performance, recommend, task_class
 from agentrelay.remote import RemotePrincipal
 from agentrelay.service import Relay
 from agentrelay.store import Store
@@ -120,6 +120,33 @@ def sample(
     return key
 
 
+def test_wait_uses_current_capacity_after_a_queue_burst(relay):
+    ws = relay.settings.workspaces["general"]
+    ws.endpoints = ["alpha"]
+    ws.budget.max_concurrent = 2
+    relay.settings.endpoints["alpha"].capacity = 2
+    for _ in range(3):
+        sample(relay, "alpha", runtime=17)
+    with relay.store.connect() as conn:
+        conn.execute("UPDATE jobs SET submitted_at=started_at-784")
+
+    def estimate():
+        return recommend(relay, {"general": None}, "reasoning", None, None, 10, 4)[0]
+
+    def enqueue(owner=None):
+        return relay.store.submit(job(), relay.fingerprint, None, 100, owner=owner)
+
+    enqueue("another-owner")
+    assert estimate().estimated_wait_s == 0
+    first = enqueue()
+    assert estimate().estimated_wait_s == 0
+    assert relay.store.claim(first, "alpha", "fixture")
+    enqueue()
+    assert estimate().estimated_wait_s == 17
+    ws.budget.max_concurrent = 1
+    assert estimate().estimated_wait_s == 34
+
+
 def test_planning_and_worker_agree(relay, monkeypatch):
     for i in range(3):
         sample(relay, "alpha", succeeded=i != 0)
@@ -148,7 +175,7 @@ def test_planning_and_worker_agree(relay, monkeypatch):
         _, rec = await local.call_tool("recommend_delegation", args)
         pick = rec["result"][0]
         assert pick["endpoint"] == "beta" and pick["samples"] == 3 and pick["success_rate"] == 1
-        assert pick["estimated_completion_s"] == 19 and pick["estimated_wait_s"] == 2
+        assert pick["estimated_completion_s"] == 17 and pick["estimated_wait_s"] == 0
         assert pick["estimated_cost_micros"] == 18 and pick["reference_cost_micros"] == 32
         worker = Worker(relay)
         async with httpx.AsyncClient(

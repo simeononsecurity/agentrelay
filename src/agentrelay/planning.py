@@ -1,5 +1,6 @@
 """Owner-scoped operating history. Job success is not a judgment of answer quality."""
 
+import math
 from collections import Counter
 from dataclasses import dataclass
 
@@ -39,7 +40,6 @@ def task_class(settings, request: JobRequest) -> TaskClass:
 class Performance:
     evidence: EvidenceSample
     runtime: float | None
-    queue: float
     throughput: float | None = None
     profile: str | None = None
 
@@ -51,7 +51,7 @@ def performance(store, workspace, owner, category, profile=None, *, first_only=F
         rows = conn.execute(
             """
             WITH scoped AS (
-                SELECT id,endpoint,model,status,started_at,finished_at,submitted_at,
+                SELECT id,endpoint,model,status,started_at,finished_at,
                        routing,failure_kind,usage
                 FROM jobs WHERE workspace=? AND owner IS NOT DISTINCT FROM ?
                   AND finished_at BETWEEN ? AND ? AND started_at IS NOT NULL
@@ -66,7 +66,7 @@ def performance(store, workspace, owner, category, profile=None, *, first_only=F
                 SELECT id,endpoint,model,status,
                        COALESCE(CAST(json_extract(routing, '$.retry_started_at') AS REAL),
                                 started_at) AS started_at,
-                       finished_at,submitted_at,usage
+                       finished_at,usage
                 FROM scoped s WHERE (json_extract(routing, '$.retry.endpoint') IS NULL
                     OR (NOT ? AND json_extract(routing, '$.retry_started_at') IS NOT NULL))
                     AND (status='succeeded' OR (status='failed' AND
@@ -81,7 +81,7 @@ def performance(store, workspace, owner, category, profile=None, *, first_only=F
                 SELECT id,json_extract(routing, '$.retry.endpoint'),
                        json_extract(routing, '$.retry.model'),
                        'failed',started_at,
-                       CAST(json_extract(routing, '$.retry.failed_at') AS REAL),submitted_at,usage
+                       CAST(json_extract(routing, '$.retry.failed_at') AS REAL),usage
                 FROM scoped WHERE json_extract(routing, '$.retry.endpoint') IS NOT NULL
             )
             SELECT endpoint,model,COUNT(*),
@@ -91,7 +91,6 @@ def performance(store, workspace, owner, category, profile=None, *, first_only=F
                       AND substr(a.action,1,4)='mcp.' AND a.outcome='succeeded'
                   )) THEN 1 ELSE 0 END),
                 AVG(CASE WHEN status='succeeded' THEN finished_at-started_at END),
-                AVG(started_at-submitted_at),
                 AVG(CASE WHEN status='succeeded' AND finished_at-started_at >= 1
                       AND CAST(json_extract(usage, '$.output_tokens') AS BIGINT)>0
                     THEN CAST(json_extract(usage, '$.output_tokens') AS REAL)
@@ -116,11 +115,10 @@ def performance(store, workspace, owner, category, profile=None, *, first_only=F
         (e, m): Performance(
             EvidenceSample(endpoint=e, model=m, samples=n, passed=p),
             round(max(0, float(run)), 2) if run is not None else None,
-            round(max(0, float(wait)), 2),
             float(speed) if speed else None,
             profile,
         )
-        for e, m, n, p, run, wait, speed in rows
+        for e, m, n, p, run, speed in rows
     }
 
 
@@ -350,13 +348,18 @@ def recommend(
         run = metric.runtime if proven else None
         wait = None
         if run is not None and not busy:
-            slots = min(
-                limit or settings.max_active,
-                global_limit,
-                r.config.capacity,
-                settings.pools[r.config.pool].capacity if r.config.pool else 32,
-            )
-            wait = round(max(metric.queue, run * (ahead // slots + int(bool(blocked)))), 2)
+            # Historical bursts affect runtime samples, never the current queue depth.
+            limits = [
+                (global_limit, len(load)),
+                (limit or global_limit, current[name]),
+                (r.config.capacity, active[r.endpoint]),
+            ]
+            if r.config.pool:
+                limits.append((settings.pools[r.config.pool].capacity, pools[r.config.pool]))
+            slots = min(cap for cap, _ in limits)
+            free = 0 if blocked else min(cap - used for cap, used in limits)
+            waves = math.ceil(max(0, ahead + 1 - free) / slots)
+            wait = round(run * waves, 2)
         pricing = r.model_config.pricing()
         adjusted = inputs + overhead(r) if inputs is not None else None
         advice = (
