@@ -2,7 +2,7 @@ import asyncio
 import time
 from dataclasses import dataclass
 
-from . import embeddings, grants, tool_access
+from . import admission, embeddings, grants, tool_access
 from .config import Endpoint, ModelConfig, Settings
 from .domain import (
     JobDetail,
@@ -48,6 +48,7 @@ class Relay:
         needs_vision = profile is not None and profile.role == "vision"
         use_mcp = request.assignment is not None and request.assignment.mcp is not None
         policy = None
+        workspace = None
         needs_embeddings = profile is not None and profile.role in embeddings.ROLES
         allowed = self.settings.endpoints.keys()
         requires_prices = False
@@ -91,6 +92,10 @@ class Relay:
             Route(name, model, config, model_config)
             for name, config in sorted(self.settings.endpoints.items())
             if name in allowed
+            and (
+                not config.replica_only
+                or (admission.can_isolate(request, workspace) and name in workspace.local_recovery)
+            )
             and (request.endpoint is None or name == request.endpoint)
             and (
                 config.selection == "auto"
@@ -98,7 +103,19 @@ class Relay:
             )
             if not config.require_model_pin or request.model is not None
             for model, model_config in sorted(config.models.items())
-            if (request.model is None or model == request.model)
+            if (
+                not request.preferred_model
+                or request.endpoint
+                or request.model
+                or (
+                    config.local
+                    and not config.billing
+                    and not config.public_only
+                    and not model_config.input_micros_per_million
+                    and not model_config.output_micros_per_million
+                )
+            )
+            and (request.model is None or model == request.model)
             and (not use_mcp or (policy and model in policy.models.get(name, [])))
             and (not needs_vision or model_config.vision)
             and (needs_embeddings == bool(model_config.embedding_dimensions))
@@ -237,7 +254,12 @@ class Relay:
         elif request.workspace and request.mode != "complete":
             commit = await current_commit(self.settings.workspaces[request.workspace])
         job_id = self.store.submit(
-            request, self.fingerprint, commit, self.settings.max_queue, owner=owner
+            request,
+            self.fingerprint,
+            commit,
+            self.settings.max_queue,
+            owner=owner,
+            settings=self.settings,
         )
         return self.store.job(job_id)
 

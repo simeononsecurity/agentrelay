@@ -94,6 +94,8 @@ class IsolatedBackend(StrictModel):
 
 
 class Endpoint(StrictModel):
+    replica_only: bool = Field(default=False, exclude_if=lambda v: not v)
+    breaker_samples: int | None = Field(default=None, ge=2, le=20, exclude_if=lambda v: v is None)
     gpu_resources: list[Name] = Field(default_factory=list, max_length=32)
     isolated_backend: IsolatedBackend | None = None
     provider: ProviderLabel | None = None
@@ -135,6 +137,10 @@ class Endpoint(StrictModel):
         ):
             raise ValueError("exclusive GPU resources require unique names and capacity one")
         target = self.isolated_backend
+        if self.replica_only and (
+            not target or not target.broker or target.only_on_conflict or self.public_only
+        ):
+            raise ValueError("replica-only endpoints need a dedicated monitored backend")
         if target:
             model = next(iter(self.models.values()))
             if (
@@ -404,6 +410,7 @@ class ProviderBackoff(StrictModel):
 
 
 class Workspace(StrictModel):
+    submission_waves: int | None = Field(default=None, ge=1, le=16, exclude_if=lambda v: v is None)
     published_skills: dict[Name, Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]] = Field(
         default_factory=dict, max_length=64
     )
@@ -852,7 +859,9 @@ class Settings(StrictModel):
         if policy["sandbox"] is None:
             del policy["sandbox"]
         for endpoint in policy["endpoints"].values():
-            # Labels describe operator policy. Only pin enforcement changes admission.
+            # Hash eligibility, not cosmetic labels. Preserve legacy non-local fingerprints.
+            if endpoint["local"] and not endpoint["public_only"] and not endpoint["billing"]:
+                endpoint["soft_local"] = True
             for field in ("provider", "local", "public_only", "billing"):
                 del endpoint[field]
             if not endpoint["gpu_resources"]:

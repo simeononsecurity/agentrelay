@@ -2,7 +2,7 @@
 
 Delegate code reviews, research and other tasks to multiple model endpoints through one MCP server. Each workspace sets which files, models and tools an agent has permission to use.
 
-[Quick start](#quick-start) · [Agent instructions and skills](#agent-instructions-and-skills) · [Upgrade to 0.14.0](#upgrade-to-0140) · [Dashboard](#dashboard) · [Demos](#demos) · [MCP tools](#mcp-tools) · [Docker](docs/mcp-container.md) · [Release notes](docs/releases.md) · [Latest release](https://github.com/simeononsecurity/agentrelay/releases/latest)
+[Quick start](#quick-start) · [Agent instructions and skills](#agent-instructions-and-skills) · [Upgrade to 0.15.0](#upgrade-to-0150) · [Dashboard](#dashboard) · [Demos](#demos) · [MCP tools](#mcp-tools) · [Docker](docs/mcp-container.md) · [Release notes](docs/releases.md) · [Latest release](https://github.com/simeononsecurity/agentrelay/releases/latest)
 
 [![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/simeononsecurity/agentrelay)
 
@@ -84,7 +84,18 @@ Merge [the example AGENTS.md](examples/AGENTS.md) into your project instructions
 | [Research with required evidence](examples/skills/agentrelay-research/SKILL.md) | Check a procedure against the approved [manuals connector](docs/delegated-tools.md#configure-one-lookup). |
 | [Delegation audit](examples/skills/agentrelay-audit/SKILL.md) | Compare three days of work, tests and skipped assignments. |
 
-## Upgrade to 0.14.0
+## Upgrade to 0.15.0
+
+| For faster delegation | Action |
+| --- | --- |
+| Limit bursts | Check `submit_slots` in `recommend_delegation`. Wait when the submission window is full. |
+| Keep work moving | Use `preferred_model` for interchangeable local jobs. Keep `endpoint` and `model` for hard pins. |
+| Run independent copies | Configure [monitored replicas](docs/release-0.15.md#replicas) with disjoint GPU reservations. |
+| Diagnose delays | Open Queue for observed constraints and Capacity for resident and unleased run times. |
+
+[Routing and upgrade guide](docs/release-0.15.md) · [Release history](docs/releases.md)
+
+### Worker skills
 
 [Skills over MCP](docs/skills-over-mcp.md) lets a compatible host discover and read approved checklists. Start a local server with `agentrelay mcp-skills`, or grant a static bearer client read access to `/mcp/skills`. Pin each shared file by SHA-256. Existing worker skills stay private by default.
 
@@ -97,7 +108,7 @@ Merge [the example AGENTS.md](examples/AGENTS.md) into your project instructions
 
 Schema 7 stays unchanged. Upgrade the worker, listener and dashboard together. Refresh MCP discovery.
 
-[Upgrade guide](docs/release-0.14.md#upgrade) · [Ten sample skills](examples/worker-skills/README.md) · [Example settings](agentrelay.example.toml)
+[Upgrade guide](docs/release-0.15.md#upgrade) · [Ten sample skills](examples/worker-skills/README.md) · [Example settings](agentrelay.example.toml)
 
 ## Dashboard
 

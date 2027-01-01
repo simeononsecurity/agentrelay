@@ -45,6 +45,8 @@ RouteState = Literal[
     "broker_unavailable",
 ]
 RouteReason = Literal[
+    "soft_preference",
+    "resident_model",
     "profile_preference",
     "task_complexity",
     "endpoint_pinned",
@@ -121,6 +123,7 @@ class Assignment(StrictModel):
 
 
 class JobRequest(StrictModel):
+    preferred_model: ModelId | None = Field(default=None, exclude_if=lambda v: v is None)
     orchestrator: Orchestrator | None = Field(default=None, exclude_if=lambda v: v is None)
     assignment: Assignment | None = Field(default=None, exclude_if=lambda v: v is None)
     grant_id: JobId | None = Field(default=None, exclude_if=lambda v: v is None)
@@ -268,7 +271,12 @@ class SkillRating(StrictModel):
     candidate: int = Field(ge=0, le=100)
 
 
+Admission = Literal["unknown", "busy", "unleased", "resident"]
+
+
 class RouteDecision(BaseModel):
+    load_state: Admission = "unknown"
+    startup_estimate_s: int = 0
     gpu_placement: Literal["shared", "isolated"] | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
@@ -379,9 +387,6 @@ class Patch(BaseModel):
     patch: str
     checks: list[CheckResult] = Field(default_factory=list)
     protected_checks: list[ProtectedCheckResult] = Field(default_factory=list)
-
-
-Admission = Literal["unknown", "busy", "unleased", "resident"]
 
 
 class ModelHealth(BaseModel):

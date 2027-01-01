@@ -172,6 +172,7 @@ class Worker:
                 return
         health_by_owner = {}
         task_stats = {}
+        signals = admission.load_signals(self.settings, self.settings.endpoints, gpu_admission)
         for row in self.store.pending():
             job_id = row["id"]
             if row["fingerprint"] != self.relay.fingerprint:
@@ -335,6 +336,7 @@ class Worker:
                             row["owner"],
                             workspace.provider_backoff,
                             text_only=workspace.text_only,
+                            endpoints=self.settings.endpoints,
                         )
                         health_by_owner[scope].busy.update(
                             name
@@ -358,6 +360,7 @@ class Worker:
                             placements=placements,
                             health=health,
                             performance=stats,
+                            load_signals=signals,
                             min_samples=workspace.adaptive_min_samples or 5,
                         )
                         if alternative.route:
@@ -372,6 +375,7 @@ class Worker:
                     time.monotonic(),
                     unavailable=unavailable,
                     placements=placements,
+                    load_signals=signals,
                     evidence=measured,
                     min_samples=workspace.adaptive_min_samples
                     if adaptive
@@ -464,6 +468,7 @@ class Worker:
                             placements=admission.placements(self.settings, held, states, auto),
                             health=health,
                             performance=stats,
+                            load_signals=signals,
                             min_samples=workspace.adaptive_min_samples,
                         ).route
                         if suggested:

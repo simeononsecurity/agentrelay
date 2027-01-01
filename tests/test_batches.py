@@ -215,3 +215,17 @@ def test_batch_rolls_back_after_an_insert_failure(relay, monkeypatch):
     with relay.store.connect() as conn:
         for table in ("batches", "batch_jobs", "jobs"):
             assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+
+
+def test_batch_window_all_or_none(relay):
+    relay.settings.workspaces["code"].submission_waves = 1
+    relay.settings.max_active = 2
+    service = BatchService(relay)
+    oversized = request("oversized")
+    oversized.items[1].endpoint = "one"
+    with pytest.raises(RelayError, match="submission window"):
+        asyncio.run(service.submit(oversized))
+    assert not list(relay.store.pending())
+    accepted = asyncio.run(service.submit(request("replayed")))
+    assert len(accepted.jobs) == 2
+    assert asyncio.run(service.submit(request("replayed"))).id == accepted.id

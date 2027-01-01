@@ -99,6 +99,8 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
             "validation. Report a skipped delegation with "
             "record_delegation_skip. Reuse an opaque assignment_id across resumed turns. "
             "Use submit_job_batch for independent jobs on one Git commit. "
+            "Respect submit_slots, wait for completion when zero. Use preferred_model for "
+            "interchangeable local tasks, endpoint and model for mandatory pins. "
             "Use get_job_patch to review a proposal and its checks. "
             "Use a stable request_id on retries and find_submission to recover lost IDs. "
             "Use get_job_progress for a compact status without model output."
@@ -276,6 +278,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         output_tokens: Annotated[int, Field(ge=0, le=10_000_000)] | None = None,
         complexity: Complexity | None = None,
         task: Task | None = None,
+        preferred_model: ModelId | None = None,
     ) -> list[Recommendation]:
         """Suggest approved automatic routes. No inference. Supply both token counts for USD
         microdollar estimates. Null means unknown. Verify project identity before submission.
@@ -284,6 +287,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         extraction or complex reasoning. Pass a sanitized task for a local suggested_skill.
         Samples measure first attempts. A null sample_profile means category history.
         estimated_timeout_s covers a reasoning request before attachment or queue adjustments.
+        submit_slots is remaining workspace submission room. Zero means wait for completion.
         Exclude skill tokens from input_tokens. Advice never attaches skills or reserves capacity.
         """
         client = authorize(
@@ -302,6 +306,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
             output_tokens,
             complexity,
             task if can_suggest else None,
+            preferred_model,
         )
         if not can_suggest:
             for choice in choices:
@@ -414,18 +419,21 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         orchestrator: Orchestrator | None = None,
         assignment: Assignment | None = None,
         complexity: Complexity | None = None,
+        preferred_model: ModelId | None = None,
     ) -> JobDetail:
         """Inspect or propose a patch. Temporary workspaces require grant_id and inspect mode.
 
         For approved review skills use assignment.profile and assignment.skills.
         For public lookups on a permanent built-in job, pass assignment.profile and
         assignment.mcp with caller-approved public inputs.
+        preferred_model is a soft local hint. Hard pins always take precedence.
         """
         client = authorize("submit_workspace_job", workspace=workspace, scoped=True, right="submit")
         return await relay.submit(
             JobRequest(
                 task=task,
                 complexity=complexity,
+                preferred_model=preferred_model,
                 workspace=workspace,
                 mode=mode,
                 runner=runner,
@@ -543,11 +551,13 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         purpose: Purpose = "work",
         orchestrator: Orchestrator | None = None,
         complexity: Complexity | None = None,
+        preferred_model: ModelId | None = None,
     ) -> JobDetail:
         """Run a profile with assignment.mcp. List tools first. Use only approved inputs.
 
         Omit tools for inherited access, narrow with tools, or use dynamic=true for
         in-job access requests. This never expands server permissions.
+        preferred_model is a soft local hint. Hard pins always take precedence.
         """
         if assignment.mcp is None:
             raise RelayError("supply assignment.mcp for a tool-enabled job")
@@ -561,6 +571,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
             purpose,
             orchestrator,
             complexity,
+            preferred_model,
         )
 
     @register("submit_profile_job", QUEUE_JOB)
@@ -574,6 +585,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         purpose: Purpose = "work",
         orchestrator: Orchestrator | None = None,
         complexity: Complexity | None = None,
+        preferred_model: ModelId | None = None,
     ) -> JobDetail:
         """Run a listed profile. Supply assignment.profile and the role's input.
 
@@ -586,12 +598,14 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         reuse the profile and purpose. Automatic routes inherit the parent endpoint and model.
         For opt-in routes pin both again. Attachments are not replayed.
         Opt in to MCP with assignment.mcp.inputs and optional tools after checking profile grants.
+        preferred_model is a soft local hint. Hard pins always take precedence.
         """
         client = authorize("submit_profile_job", workspace=workspace, scoped=True, right="submit")
         return await relay.submit(
             JobRequest(
                 task=task,
                 complexity=complexity,
+                preferred_model=preferred_model,
                 mode="complete",
                 workspace=workspace,
                 assignment=assignment,
@@ -692,11 +706,13 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
         purpose: Purpose = "work",
         orchestrator: Orchestrator | None = None,
         complexity: Complexity | None = None,
+        preferred_model: ModelId | None = None,
     ) -> JobDetail:
         """Delegate sanitized reasoning or source review with no files, shell, network or tools.
 
         Remote clients need submit permission on a text-only workspace. Omit workspace
         only when exactly one is authorized. Mark connectivity checks with purpose=test.
+        preferred_model is a soft local hint. Hard pins always take precedence.
         """
         if remote and workspace is None:
             principal = current_client()
@@ -718,6 +734,7 @@ def create_server(relay: Relay, *, remote: bool = False, canonical_only: bool = 
             JobRequest(
                 task=task,
                 complexity=complexity,
+                preferred_model=preferred_model,
                 mode="complete",
                 workspace=workspace,
                 purpose=purpose_for(request_id, purpose),

@@ -386,6 +386,7 @@ class Store:
         commit: str | None,
         limit: int,
         *,
+        settings=None,
         owner: str | None = None,
     ) -> str:
         with self.connect() as conn:
@@ -398,6 +399,10 @@ class Store:
                 >= limit
             ):
                 raise RelayError("job queue is full; wait for jobs to start or cancel queued work")
+            if settings:
+                from .window import check_window
+
+                check_window(conn, settings, [request])
             if request.source_job_ids:
                 if commit is None:
                     raise RelayError("combined verification requires a common base")
@@ -604,6 +609,17 @@ class Store:
                 >= global_limit
             ):
                 return False
+            if cfg and cfg.replica_only:
+                from . import brokers
+
+                target = cfg.isolated_backend
+                if (
+                    not routing
+                    or routing.gpu_placement != "isolated"
+                    or brokers.read(self.directory, cfg.broker_health_urls[target.broker])
+                    != "ready"
+                ):
+                    return False
             if cfg and cfg.gpu_resources:
                 needed = admission.resources(cfg, routing.gpu_placement if routing else None)
                 if not admission.reserved(conn, settings).isdisjoint(needed):

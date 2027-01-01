@@ -313,6 +313,23 @@ def capacity(conn, settings, spaces, end):
             (end - 3600, end),
         )
     }
+    durations = {
+        (w, e, m, state): (int(n), round(float(duration), 2))
+        for w, e, m, state, n, duration in conn.execute(
+            """
+            SELECT workspace,endpoint,model,json_extract(routing,'$.load_state'),
+                   COUNT(*), AVG(finished_at-started_at)
+            FROM jobs WHERE status='succeeded' AND started_at IS NOT NULL
+              AND finished_at BETWEEN ? AND ? AND json_extract(request,'$.purpose')='work'
+              AND json_extract(request,'$.evaluation') IS NULL
+              AND json_extract(routing,'$.retry.endpoint') IS NULL
+              AND json_extract(routing,'$.load_state') IN ('resident','unleased')
+              AND CAST(json_extract(usage,'$.requests') AS INTEGER)>0
+            GROUP BY 1,2,3,4
+            """,
+            (end - 30 * 86400, end),
+        )
+    }
     runtimes = {
         (e, m): float(t)
         for e, m, t in conn.execute(
@@ -372,6 +389,8 @@ def capacity(conn, settings, spaces, end):
                 result.append(
                     dict(
                         workspace=w,
+                        resident=durations.get((w, e, model, "resident")),
+                        unleased=durations.get((w, e, model, "unleased")),
                         latest=outcome,
                         age_s=age,
                         endpoint=e,
@@ -470,3 +489,77 @@ def model_inventory(conn, settings, spaces, models, start, end, workspace):
                 )
             )
     return catalog
+
+
+def queue_details(conn, settings, args, spaces, end):
+    """Report observable constraints without returning request text, IDs or resource names."""
+    active = Counter()
+    running = Counter()
+    for w, e, n in conn.execute(
+        "SELECT workspace,endpoint,COUNT(*) FROM jobs WHERE status='running' GROUP BY 1,2"
+    ):
+        active[e] += n
+        running[w] += n
+    held = admission.reserved(conn, settings)
+    states = brokers.snapshot(settings, Path(settings.state_dir))
+    unavailable = brokers.unavailable(states)
+    limit = settings.global_max_active or settings.max_active
+    query = """
+        WITH waiting AS (
+            SELECT workspace,submitted_at,
+                json_extract(request,'$.endpoint') AS pin,
+                json_extract(request,'$.model') AS choice,
+                CASE WHEN json_extract(request,'$.evaluation') IS NOT NULL
+                    OR json_extract(request,'$.purpose')='test' THEN 'test'
+                    WHEN json_extract(request,'$.purpose')='work' THEN 'work'
+                    ELSE 'unknown' END AS purpose
+            FROM jobs WHERE status='queued' AND submitted_at BETWEEN ? AND ?
+        )
+        SELECT workspace,pin,choice,MIN(submitted_at),COUNT(*) FROM waiting
+        WHERE (?='all' OR purpose=?) AND (?='' OR workspace=?) GROUP BY 1,2,3
+        ORDER BY MIN(submitted_at)
+    """
+    result = []
+    for w, e, m, at, n in conn.execute(query, args[2:]):
+        if w not in spaces:
+            continue
+        ws = settings.workspaces[w]
+        cfg = settings.endpoints.get(e) if e in ws.endpoints else None
+        if sum(active.values()) >= limit:
+            reason = "global_capacity"
+        elif ws.budget.max_concurrent and running[w] >= ws.budget.max_concurrent:
+            reason = "workspace_capacity"
+        elif cfg and active[e] >= cfg.capacity:
+            reason = "endpoint_capacity"
+        elif (
+            cfg
+            and cfg.pool
+            and sum(active[k] for k, v in settings.endpoints.items() if v.pool == cfg.pool)
+            >= settings.pools[cfg.pool].capacity
+        ):
+            reason = "pool_capacity"
+        elif cfg and e in unavailable:
+            reason = "broker_unavailable"
+        elif cfg and not held.isdisjoint(cfg.gpu_resources):
+            reason = "gpu_conflict"
+        elif (
+            cfg
+            and admission.placement(cfg, held, states.get(e, {}), allow_isolated=False) == "blocked"
+        ):
+            reason = "gpu_admission"
+        elif e or m:
+            reason = "pinned_route_pending"
+        else:
+            reason = "awaiting_dispatch"
+        model = m if any(m in settings.endpoints[k].models for k in ws.endpoints) else None
+        result.append(
+            dict(
+                workspace=w,
+                endpoint=e if cfg else None,
+                model=model,
+                oldest_s=max(0, round(end - at, 1)),
+                count=n,
+                reason=reason,
+            )
+        )
+    return result

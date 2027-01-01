@@ -4,6 +4,7 @@
 
 | Version | Highlights | Upgrade guide |
 | --- | --- | --- |
+| [0.15.0](release-0.15.md) | Local model preferences, bounded submission, monitored replicas and queue diagnostics | [Upgrade and configure](release-0.15.md#upgrade) |
 | [0.14.0](release-0.14.md) | Read-only Skills over MCP, per-client access and pinned documents | [Publish a skill](release-0.14.md#upgrade) |
 | [0.13.0](release-0.13.md) | Reviewed skill imports, compact routing, dashboard comparisons and private rollback | [Upgrade and import](release-0.13.md#upgrade) |
 | [0.12.0](release-0.12.md) | Optional worker skills, version pins and performance comparisons | [Enable skills](release-0.12.md#upgrade) |

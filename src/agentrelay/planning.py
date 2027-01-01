@@ -178,6 +178,9 @@ def suggestion(settings, workspace, options, task, profile):
 
 
 class Recommendation(BaseModel):
+    submit_slots: int | None = None
+    load_state: str = "unknown"
+    startup_estimate_s: int = 0
     gpu_placement: str | None = None
     suggested_skill: SkillAdvice | None = None
     complexity: str | None = None
@@ -207,6 +210,7 @@ def recommend(
     outputs,
     complexity=None,
     task=None,
+    preferred_model=None,
 ):
     settings = relay.settings
     states = brokers.snapshot(settings, relay.store.directory)
@@ -268,6 +272,7 @@ def recommend(
             workspace=name,
             mode="complete" if ws.text_only else "inspect",
             task=task or "estimate",
+            preferred_model=preferred_model,
             complexity=complexity,
             assignment=Assignment(
                 profile=selected,
@@ -301,12 +306,21 @@ def recommend(
         ]
         if not routes:
             continue
-        health = route_health(relay.store, name, owner, ws.provider_backoff, text_only=ws.text_only)
+        health = route_health(
+            relay.store,
+            name,
+            owner,
+            ws.provider_backoff,
+            text_only=ws.text_only,
+            endpoints=settings.endpoints,
+        )
         health.busy.update(
             e for e in ws.endpoints if gpu_admission(settings.endpoints[e].gpu_admission) == "busy"
         )
         minimum = ws.adaptive_min_samples or 5
         stats = routing_history(relay.store, name, owner, category, selected, minimum)
+
+        signals = admission.load_signals(settings, ws.endpoints, gpu_admission)
 
         def plan(counts, shared, reserved):
             return select_route(
@@ -321,6 +335,7 @@ def recommend(
                 placements=admission.placements(settings, reserved, states, req),
                 health=health,
                 performance=stats,
+                load_signals=signals,
                 min_samples=minimum,
             )
 
@@ -340,14 +355,19 @@ def recommend(
         blocked = saturated or (limit and current[name] >= limit) or len(load) >= global_limit
         availability = "busy" if busy else "capacity" if blocked else "available"
         with relay.store.connect() as conn:
+            from .window import slots as submission_slots
+
+            room = submission_slots(conn, settings, name)
             ahead = conn.execute(
                 "SELECT COUNT(*) FROM jobs WHERE workspace=? "
                 "AND owner IS NOT DISTINCT FROM ? AND status='queued'",
                 (name, owner),
             ).fetchone()[0]
+        if room == 0 and availability == "available":
+            availability = "capacity"
         run = metric.runtime if proven else None
         wait = None
-        if run is not None and not busy:
+        if run is not None and not busy and room != 0:
             # Historical bursts affect runtime samples, never the current queue depth.
             limits = [
                 (global_limit, len(load)),
@@ -376,6 +396,9 @@ def recommend(
             Recommendation(
                 workspace=name,
                 suggested_skill=advice,
+                submit_slots=room,
+                load_state=choice.decision.load_state,
+                startup_estimate_s=choice.decision.startup_estimate_s,
                 gpu_placement=choice.decision.gpu_placement,
                 profile=selected,
                 endpoint=r.endpoint,
@@ -392,7 +415,9 @@ def recommend(
                 )
                 if adjusted is not None and category == "reasoning"
                 else None,
-                estimated_completion_s=round(wait + run, 2) if wait is not None else None,
+                estimated_completion_s=round(wait + run + choice.decision.startup_estimate_s, 2)
+                if wait is not None
+                else None,
                 estimated_cost_micros=pricing.estimate(adjusted, outputs),
                 reference_cost_micros=pricing.reference.estimate(adjusted, outputs)
                 if pricing.reference

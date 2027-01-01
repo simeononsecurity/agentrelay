@@ -34,10 +34,12 @@ def route_health(
     policy: ProviderBackoff | None,
     *,
     text_only: bool = True,
+    endpoints=None,
 ) -> Health:
     """Compare recent provider availability for one caller, never tasks or answer quality."""
     samples = policy.samples if policy else 3
     window = policy.window_s if policy else 86400
+    overrides = {n: e.breaker_samples for n, e in (endpoints or {}).items() if e.breaker_samples}
     with store.connect() as conn:
         now = store.database_now(conn)
         rows = conn.execute(
@@ -54,7 +56,7 @@ def route_health(
                        COALESCE(CAST(json_extract(routing, '$.retry_started_at') AS REAL),
                                 started_at) AS started_at
                 FROM scoped WHERE status='succeeded' OR
-                    (status='failed' AND failure_kind='provider')
+                    (status='failed' AND failure_kind IN ('provider','timeout'))
                 UNION ALL
                 SELECT id,json_extract(routing, '$.retry.endpoint'),
                        json_extract(routing, '$.retry.model'),
@@ -70,7 +72,7 @@ def route_health(
             )
             SELECT endpoint,model,status,error,finished_at,started_at FROM ranked WHERE n<=?
         """,
-            (workspace, owner, text_only, now - window, now, samples),
+            (workspace, owner, text_only, now - window, now, max([samples, *overrides.values()])),
         ).fetchall()
     results = {}
     for endpoint, model, status, error, finished, started in rows:
@@ -78,6 +80,8 @@ def route_health(
         results.setdefault(key, []).append((status, error, finished, started))
     health = Health(set(), set(), {}, set(), set())
     for key, group in results.items():
+        required = overrides.get(key[0], samples)
+        group = sorted(group, key=lambda item: item[2], reverse=True)[:required]
         elapsed = [max(end - start, 0) for _, _, end, start in group if start is not None]
         latest = max(t for _, _, t, _ in group)
         stats = ModelHealth(
@@ -88,14 +92,14 @@ def route_health(
             average_run_s=round(sum(elapsed) / len(elapsed), 2) if elapsed else None,
         )
         health.stats[key] = stats
-        if len(group) < samples:
+        if len(group) < required:
             stats.advice = "insufficient_evidence"
             continue
-        if stats.successes == samples:
+        if stats.successes == required:
             stats.advice = "available"
             if policy and key[0] in policy.fallback_endpoints:
                 health.proven.add(key)
-        if stats.transient_failures == samples:
+        if stats.transient_failures == required:
             stats.advice = "avoid"
             pause = policy.pause_s if policy else 120
             if latest + pause > now:
@@ -149,7 +153,12 @@ def catalog_health(
         if not visible:
             continue
         health = route_health(
-            store, name, owner, workspace.provider_backoff, text_only=workspace.text_only
+            store,
+            name,
+            owner,
+            workspace.provider_backoff,
+            text_only=workspace.text_only,
+            endpoints=settings.endpoints,
         )
         # A primary outside this page still affects recommendations for its fallback.
         avoiding = any(
@@ -237,6 +246,7 @@ def select_route(
     performance: Mapping | None = None,
     unavailable: set[str] | None = None,
     placements: Mapping[str, str | None] | None = None,
+    load_signals: Mapping[str, tuple[str, int]] | None = None,
 ) -> Selection:
     groups: dict[str, list[Route]] = {}
     for route in routes:
@@ -303,6 +313,7 @@ def select_route(
         and request.endpoint is None
         and request.model is None
         and request.evaluation is None
+        and not request.preferred_model
         and all(
             c.state in {"capacity", "shared_pool_capacity"} and c.cooldown_remaining_s is None
             for c in candidates
@@ -371,6 +382,7 @@ def select_route(
             chosen, first = ready[0]
         if ready:
             available = ready
+    soft_candidates = available
     level = complexity(request)
     if (
         request.purpose == "work"
@@ -404,6 +416,31 @@ def select_route(
             available = preferred
             chosen, first = preferred[0]
             adaptive_reason = "profile_preference" if matched else "task_complexity"
+    # A preference never expands eligibility or authorizes metered overflow.
+    if (
+        request.preferred_model
+        and not request.endpoint
+        and not request.model
+        and not request.evaluation
+        and evidence is None
+    ):
+        matches = [
+            (r, c)
+            for r, c in soft_candidates
+            if r.model == request.preferred_model
+            and r.config.local
+            and not r.config.billing
+            and r.config.selection == "auto"
+            and not r.model_config.input_micros_per_million
+            and not r.model_config.output_micros_per_million
+            and not (
+                health and (r.endpoint in health.busy or (r.endpoint, r.model) in health.paused)
+            )
+        ]
+        if matches:
+            available = matches
+            chosen, first = matches[0]
+            adaptive_reason = "soft_preference"
     compared: list[EvidenceSample] = []
     top = [pair for pair in available if pair[1].priority == first.priority]
     if evidence is not None and len(top) > 1:
@@ -424,6 +461,39 @@ def select_route(
                 ]
             else:
                 compared = []
+    if (
+        load_signals
+        and len(top) > 1
+        and not request.endpoint
+        and not request.model
+        and not request.evaluation
+        and evidence is None
+        and request.purpose == "work"
+    ):
+        # Stay within the configured tier and task class. Prefer measured reliability.
+        warm = [
+            pair
+            for pair in top
+            if load_signals.get(pair[0].endpoint, ("unknown", 0))[0] == "resident"
+        ]
+
+        def proven_failure(pair):
+            r = pair[0]
+            s = (performance or {}).get((r.endpoint, r.model))
+            return s and s.evidence.samples >= min_samples and s.evidence.pass_rate < 0.9
+
+        if warm and all(
+            r.config.local
+            and not r.config.billing
+            and not r.model_config.input_micros_per_million
+            and not r.model_config.output_micros_per_million
+            for r, _ in top
+        ):
+            trusted_warm = [pair for pair in warm if not proven_failure(pair)]
+            if trusted_warm and load_signals.get(chosen.endpoint, ("unknown", 0))[0] == "unleased":
+                top = trusted_warm
+                chosen, first = top[0]
+                adaptive_reason = "resident_model"
     if performance is not None and evidence is None and not request.endpoint and not request.model:
         scores = [performance.get((r.endpoint, r.model)) for r, _ in top]
         proven = [
@@ -443,7 +513,10 @@ def select_route(
                 range(len(top)),
                 key=lambda i: (
                     -scores[i].evidence.pass_rate,
-                    scores[i].runtime if scores[i].runtime is not None else float("inf"),
+                    scores[i].runtime
+                    + (load_signals or {}).get(top[i][0].endpoint, ("unknown", 0))[1]
+                    if scores[i].runtime is not None
+                    else float("inf"),
                 ),
             )
             if fastest or len({s.evidence.pass_rate for s in scores}) > 1:
@@ -521,6 +594,8 @@ def select_route(
     return Selection(
         chosen,
         RouteDecision(
+            load_state=(load_signals or {}).get(chosen.endpoint, ("unknown", 0))[0],
+            startup_estimate_s=(load_signals or {}).get(chosen.endpoint, ("unknown", 0))[1],
             gpu_placement=placements.get(chosen.endpoint) if placements else None,
             complexity=level,
             pricing=chosen.model_config.pricing(),

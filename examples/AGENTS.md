@@ -28,3 +28,9 @@ Assign each independent task a random opaque identifier. Preserve the identifier
 When authorized, use `record_delegation_skip` once for a decision to leave work undelegated. Use the identifier as `request_id` and, where supported, `assignment_id`. Include the reporting workspace and orchestrator. Never send prompts, model names, paths or private identifiers in skip telemetry.
 
 Choose the closest supported reason. Distinguish `pin_unavailable`, `capacity_busy`, `capability_missing` and `connectivity_failure`. Older servers accept `no_suitable_model` for the first three and `service_unavailable` for connectivity. After an outage, report only assignments still skipped. Do not count failed jobs, pending submissions or successful redirects as skips.
+
+## Scheduling in AgentRelay 0.15+
+
+Use `recommend_delegation` before each group. When `submit_slots` is zero, wait for a completion and refresh. Split large groups before submission. A rejected batch inserts no jobs. Reuse the same opaque ID only for an unchanged retry.
+
+Prefer `preferred_model` for interchangeable local work when exposed. Preserve explicit endpoint and model pins, required evidence, privacy and spending restrictions. For automatic replica routes leave hard pins unset. Never send provider backend identifiers.

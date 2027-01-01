@@ -297,8 +297,9 @@ function table() {
     }
   }
   if (active==="queue") {
-    headers=["Workspace","Status","Endpoint","Model","Jobs"];
-    for (const m of data.live) rows.push([m.workspace,m.status,m.endpoint||"Pending",m.model||"Pending",fmt(m.count)]);
+    headers=["Workspace","Status","Endpoint","Model","Jobs","Oldest wait","Observed constraint"];
+    for (const m of data.live) if (m.status==="running") rows.push([m.workspace,m.status,m.endpoint||"Pending",m.model||"Pending",fmt(m.count),"—","—"]);
+    for (const m of data.queue_details) rows.push([m.workspace,"queued",m.endpoint||"Automatic",m.model||"Automatic",fmt(m.count),fmt(m.oldest_s)+"s",m.reason.replaceAll("_"," ")]);
   }
   if (active==="reliability") {
     headers=["Model","Endpoint","Attempt success","Failures","Timed calls","P50","P95","P99"];
@@ -311,11 +312,12 @@ function table() {
       m.workspace,fmt(m.jobs),pct(m.first,m.jobs),fmt(m.jobs-m.first),fmt(m.recovered),pct(m.succeeded,m.jobs)]);
   }
   if (active==="capacity") {
-    headers=["Model","Endpoint","Workspace","Selection","Last hour","Free slots","GPU lease","GPU placement","Broker health","Queued","Est. wait"];
+    headers=["Model","Endpoint","Workspace","Selection","Last hour","Free slots","GPU lease","GPU placement","Broker health","Queued","Est. wait","Resident run · 30d","Unleased run · 30d"];
     for (const m of data.capacity) rows.push([m.model,m.endpoint,m.workspace,m.selection,
       m.age_s==null?"Unknown":m.latest+" · "+fmt(m.age_s)+"s ago",fmt(m.available),
       m.admission,m.gpu_placement||"Unmanaged",Object.entries(m.brokers||{}).map(([k,v])=>k+" · "+v).join(", ")||"Off",
-      fmt(m.queued),m.wait==null?"N/A":fmt(m.wait)+"s"]);
+      fmt(m.queued),m.wait==null?"N/A":fmt(m.wait)+"s",
+      ...[m.resident,m.unleased].map(v=>v==null?"N/A":v[1]+"s ("+fmt(v[0])+")")]);
   }
   if (["routing","clients","tasks"].includes(active)) {
     headers=[active==="routing"?"Selection":active==="clients"?"Client":"Task","Finished","First attempt","Eventual",

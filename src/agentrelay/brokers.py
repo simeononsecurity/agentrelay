@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import os
+import stat
 import time
 from contextlib import suppress
 from pathlib import Path
@@ -97,15 +98,28 @@ async def monitor(urls, directory, transport=None):
 
 def read(directory, url):
     try:
-        with cache_file(directory, url).open("rb") as stream:
-            at, state = json.loads(stream.read(128))
+        fd = os.open(cache_file(directory, url), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1
+                or info.st_uid != os.geteuid()
+                or info.st_mode & 0o022
+                or info.st_size > 128
+            ):
+                return "unknown"
+            payload = json.loads(stream.read(129))
+            if not isinstance(payload, list) or len(payload) != 2:
+                return "unknown"
+            at, state = payload
         if (
             type(at) in (float, int)
             and 0 <= time.time() - at <= TTL
             and state in ("ready", "busy", "down")
         ):
             return state
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, RecursionError, OverflowError):
         pass
     return "unknown"
 

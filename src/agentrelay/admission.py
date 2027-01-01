@@ -95,6 +95,18 @@ def gpu_admission(config: GpuAdmission | None) -> Admission:
     return "resident" if owned == len(config.gpu_ids) else "unknown" if owned else "unleased"
 
 
+def load_signals(settings, names, probe=gpu_admission):
+    # Unknown is not evidence of a cold start. Hints never grant dispatch.
+    signals = {}
+    for name in names:
+        cfg = settings.endpoints[name].gpu_admission
+        if cfg:
+            state = probe(cfg)
+            hint, delay = capacity_hint(cfg) if state == "unleased" else ("unknown", 0)
+            signals[name] = (state, delay if state == hint == "unleased" else 0)
+    return signals
+
+
 def resources(endpoint, placement):
     """Unknown and legacy placements conservatively reserve the entire pool."""
     if placement == "isolated" and endpoint.isolated_backend:
@@ -157,7 +169,7 @@ def placement(cfg, held, reports, *, allow_isolated):
         and lease in (None, "resident", "unleased")
     ):
         return "isolated"
-    if conflict:
+    if conflict or cfg.replica_only:
         return "blocked"
     # A busy lease prevents fixed GPU dispatch. A pool may still have a ready peer.
     if lease == "busy" and not any(

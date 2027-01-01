@@ -169,6 +169,7 @@ def snapshot(settings, postgres, days=7, purpose="all", workspace="", *, now=Non
             "limit": settings.endpoint_limit,
         }
         diagnostics["capacity"] = insights.capacity(conn, settings, spaces, end)
+        diagnostics["queue_details"] = insights.queue_details(conn, settings, args, spaces, end)
         for name, counts in spaces.items():
             if purpose in ("all", "work"):
                 for reason, caller, count in skip_counts(conn, name, start, end):

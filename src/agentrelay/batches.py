@@ -58,6 +58,7 @@ CheckOutcome = Literal["passed", "failed", "timed_out", "unavailable"]
 
 
 class BatchItem(StrictModel):
+    preferred_model: ModelId | None = Field(default=None, exclude_if=lambda v: v is None)
     task: Task
     label: Annotated[str, Field(min_length=1, max_length=80)] | None = None
     mode: CodingMode = "propose"
@@ -68,6 +69,7 @@ class BatchItem(StrictModel):
     def job_request(self, workspace: str) -> JobRequest:
         return JobRequest(
             task=self.task,
+            preferred_model=self.preferred_model,
             mode=self.mode,
             runner=self.runner,
             workspace=workspace,
@@ -241,6 +243,9 @@ class BatchService:
             if queued + len(jobs) > self.relay.settings.max_queue:
                 raise RelayError("job queue has insufficient room for the entire batch")
 
+            from .window import check_window
+
+            check_window(conn, self.relay.settings, jobs)
             batch_id = uuid4().hex
             conn.execute(
                 "INSERT INTO batches(id, request_id, request, workspace, "
