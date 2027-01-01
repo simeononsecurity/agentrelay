@@ -13,10 +13,12 @@ from agentrelay.controls import budget_status
 from agentrelay.delegation import delegation_report, record_skip
 from agentrelay.domain import JobRequest, Usage
 from agentrelay.mcp_server import create_server
+from agentrelay.postgres import postgres_sql
 from agentrelay.remote import RemotePrincipal, audit, audit_history
 from agentrelay.scorecards import scorecards
 from agentrelay.service import Relay
 from agentrelay.store import Store
+from agentrelay.window import slots
 from agentrelay.worker import Worker
 
 
@@ -48,6 +50,14 @@ def postgres(tmp_path):
             admin.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
 
 
+def test_json_extraction_ignores_spacing():
+    sql = "SELECT json_extract(request,'$.endpoint'), json_extract(routing, '$.retry.model')"
+    assert (
+        postgres_sql(sql)
+        == "SELECT (request::jsonb #>> '{endpoint}'), (routing::jsonb #>> '{retry,model}')"
+    )
+
+
 def test_postgres_operator_metrics(postgres):
     from agentrelay import dashboard, tool_access
     from agentrelay.planning import performance
@@ -56,12 +66,18 @@ def test_postgres_operator_metrics(postgres):
     config = Settings.model_validate(
         {
             "endpoints": {"local": {"base_url": "https://example.invalid", "models": {"m": {}}}},
-            "workspaces": {"general": {"text_only": True, "endpoints": ["local"]}},
+            "workspaces": {
+                "general": {"text_only": True, "endpoints": ["local"], "submission_waves": 1}
+            },
         }
     )
     req = JobRequest(mode="complete", workspace="general", task="hidden")
     key = a.submit(req, "fixture", None, 10)
+    with a.connect() as conn:
+        assert slots(conn, config, "general", "local") == 1
     assert a.claim(key, "local", "m", worker_id="test")
+    with a.connect() as conn:
+        assert slots(conn, config, "general", "local") == 0
     a.finish(key, "succeeded", Usage(input_tokens=42, output_tokens=2), worker_id="test")
     report = dashboard.snapshot(config, a.postgres)
     assert report["total"]["tokens"] == 44

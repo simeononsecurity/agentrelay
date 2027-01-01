@@ -8,7 +8,7 @@ from ipaddress import ip_address
 
 from .domain import RelayError
 
-_JSON_VALUE = re.compile(r"json_extract\(([\w.]+), '\$\.([\w.]+)'\)")
+_JSON_VALUE = re.compile(r"json_extract\(([\w.]+),\s*'\$\.([\w.]+)'\)")
 _JSON_LIST = re.compile(r"json_(each|array_length)\(([\w.]+)\)")
 _WRITE_LOCK_ID = 0x4167656E7452656C
 
